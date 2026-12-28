@@ -1910,22 +1910,31 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     handleSelectTocEntry(target.entry);
   }, [chapterQuery, displayTocEntries, rawTocTitles, handleSelectTocEntry]);
 
+  const currentActiveOpPid =
+    (readerConfig.readMode === 'paged' ? slices[pagedSliceIndex]?.postPid : tocScrollActivePid) ||
+    null;
+
   const handleLocateCurrentChapterInToc = useCallback(() => {
-    const idx = displayedTocEntries.findIndex(
-      (item) =>
-        (item.entry.pid && currentPagePidSet.has(item.entry.pid)) ||
-        (item.entry.page && item.entry.page === currentPage),
-    );
+    let idx = currentActiveOpPid
+      ? displayedTocEntries.findIndex((item) => item.entry.pid === currentActiveOpPid)
+      : -1;
+    if (idx < 0) {
+      idx = displayedTocEntries.findIndex(
+        (item) =>
+          (item.entry.pid && currentPagePidSet.has(item.entry.pid)) ||
+          (item.entry.page && item.entry.page === currentPage),
+      );
+    }
     if (idx < 0) {
       Toast.show('当前页暂无对应目录项，可切换「贴主楼层」或按章号直达', { position: 0 });
       return;
     }
     try {
-      tocListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.2 });
+      tocListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.3 });
     } catch {
       tocListRef.current?.scrollToOffset({ offset: Math.max(0, idx * 48), animated: true });
     }
-  }, [displayedTocEntries, currentPagePidSet, currentPage]);
+  }, [displayedTocEntries, currentActiveOpPid, currentPagePidSet, currentPage]);
 
   const rawDisplayTitle = parsedPage?.title || paramTitle || `主题 ${tid}`;
   const displayTitle = useMemo(
@@ -1976,9 +1985,6 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     () => filterAndOrderTocEntries(displayFullOpEntries, opTocQuery, opTocDescending, rawFullOpTitles),
     [displayFullOpEntries, opTocQuery, opTocDescending, rawFullOpTitles],
   );
-
-  const currentActiveOpPid =
-    (readerConfig.readMode === 'paged' ? activeSlice?.postPid : tocScrollActivePid) || null;
 
   const handleSubmitFullOpJump = useCallback(() => {
     const trimmed = opTocQuery.trim();
@@ -3005,13 +3011,13 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                       </MyText>
                     }
                     renderItem={({ item: { entry, chapterNumber } }) => {
-                      const isOnCurrentPage = Boolean(
-                        entry.pid && currentPagePidSet.has(entry.pid),
+                      const isCurrentChapter = Boolean(
+                        currentActiveOpPid && entry.pid === currentActiveOpPid,
                       );
                       const metaHint = [
                         entry.page ? `P.${entry.page}` : '',
                         entry.floorLabel || '',
-                        isOnCurrentPage ? '当前页' : '',
+                        isCurrentChapter ? '当前' : '',
                       ]
                         .filter(Boolean)
                         .join(' · ');
@@ -3022,8 +3028,8 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                             styles.tocItem,
                             {
                               borderBottomColor: colors.divider,
-                              backgroundColor: isOnCurrentPage ? colors.accentSoft : 'transparent',
-                              paddingHorizontal: isOnCurrentPage ? 8 : 2,
+                              backgroundColor: isCurrentChapter ? colors.accentSoft : 'transparent',
+                              paddingHorizontal: isCurrentChapter ? 8 : 2,
                               borderRadius: 6,
                             },
                           ]}
@@ -3033,7 +3039,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                               style={{
                                 fontSize: 11,
                                 fontWeight: '700',
-                                color: isOnCurrentPage ? colors.primary : colors.textSecondary,
+                                color: isCurrentChapter ? colors.primary : colors.textSecondary,
                                 minWidth: 34,
                                 marginRight: 6,
                               }}
@@ -3045,8 +3051,8 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                               style={{
                                 flex: 1,
                                 fontSize: 13,
-                                fontWeight: isOnCurrentPage ? '700' : '500',
-                                color: isOnCurrentPage ? colors.primary : colors.text,
+                                fontWeight: isCurrentChapter ? '700' : '500',
+                                color: isCurrentChapter ? colors.primary : colors.text,
                               }}
                             >
                               {entry.title}
@@ -3055,7 +3061,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                               <MyText
                                 style={{
                                   fontSize: 11,
-                                  color: isOnCurrentPage ? colors.primary : colors.textSecondary,
+                                  color: isCurrentChapter ? colors.primary : colors.textSecondary,
                                   marginLeft: 8,
                                 }}
                               >
