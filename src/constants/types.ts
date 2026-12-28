@@ -59,11 +59,11 @@ export interface ParsedNovelForumPage {
 
 export type NovelBlock =
   | { type: 'heading'; text: string }
-  | { type: 'paragraph'; text: string }
-  | { type: 'quote'; text: string }
+  | { type: 'paragraph'; text: string; continued?: boolean }
+  | { type: 'quote'; text: string; continued?: boolean }
   | { type: 'spoiler'; text: string }
   | { type: 'image'; url: string }
-  | { type: 'divider' };
+  | { type: 'divider'; label?: string };
 
 export interface NovelPost {
   pid: string;
@@ -91,6 +91,7 @@ export interface NovelTocEntry {
 export interface NovelPagedSlice {
   sliceIndex: number;
   postPid: string;
+  postPids?: string[];
   floorLabel: string;
   authorName: string;
   postDate: string;

@@ -21,6 +21,9 @@ import { VolumeManager } from 'react-native-volume-manager';
 import { useSnapshot } from 'valtio';
 import MyText from '../components/MyText';
 import NovelInlineImage from '../components/NovelInlineImage';
+import NovelPagedTurnView, {
+  type NovelPagedTurnViewHandle,
+} from '../components/NovelPagedTurnView';
 import { THEMES, getThemeById } from '../constants/themes';
 import type {
   AppStackParamList,
@@ -57,11 +60,15 @@ import {
   computeOpPostOrdinal,
   extractFloorSnippet,
   filterAndOrderTocEntries,
+  getSliceAnchor,
   paginateNovelBlocks,
   parseOpPostOrdinalQuery,
   resolveOpPostTarget,
+  resolveSliceIndexByAnchor,
   resolveTocQuickJumpEntry,
+  wrapTextToVisualLines,
   type IndexedTocEntry,
+  type NovelSliceAnchor,
   type OpPostPaginationMeta,
 } from '../utils/novelParser';
 
@@ -69,6 +76,9 @@ type NovelReaderProps = StackScreenProps<AppStackParamList, 'NovelReader'>;
 
 type ActivePanel = 'none' | 'toc' | 'typography' | 'theme';
 type TocTab = 'directory' | 'floors';
+
+const PAGED_PADDING_TOP = 14;
+const PAGED_PADDING_BOTTOM = 12;
 
 function formatClock(date: Date): string {
   const h = String(date.getHours()).padStart(2, '0');
@@ -107,6 +117,10 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     initialSaved?.pagedSliceIndex ?? 0,
   );
   const [clockText, setClockText] = useState<string>(() => formatClock(new Date()));
+  const [pagedViewport, setPagedViewport] = useState<{ width: number; height: number }>(() => ({
+    width: windowWidth,
+    height: Math.max(320, windowHeight - 90),
+  }));
 
   const [threadTocEntries, setThreadTocEntries] = useState<NovelTocEntry[]>([]);
   const [tocLoading, setTocLoading] = useState<boolean>(false);
@@ -120,7 +134,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const [tocDescending, setTocDescending] = useState<boolean>(false);
 
   const scrollViewRef = useRef<ScrollView>(null);
-  const pagedScrollRef = useRef<ScrollView>(null);
+  const pagedTurnRef = useRef<NovelPagedTurnViewHandle>(null);
   const tocListRef = useRef<FlatList<IndexedTocEntry>>(null);
   const scrollMetricsRef = useRef<{ offsetY: number; contentHeight: number; layoutHeight: number }>({
     offsetY: 0,
@@ -147,6 +161,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const pendingJumpToLastSliceRef = useRef<boolean>(false);
   const pagedSliceIndexRef = useRef<number>(initialSaved?.pagedSliceIndex ?? 0);
   pagedSliceIndexRef.current = pagedSliceIndex;
+  const pagedAnchorRef = useRef<{ pageKey: string; anchor: NovelSliceAnchor } | null>(null);
   const authorOnlyRef = useRef<boolean>(authorOnly);
   authorOnlyRef.current = authorOnly;
   const postOffsetsRef = useRef<Record<string, number>>({});
@@ -400,21 +415,18 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     };
   }, []);
 
-  // Compute dynamic charsPerPage for paged mode with safe vertical margin to avoid clipping
-  const charsPerPage = useMemo(() => {
-    const usableW = Math.max(200, windowWidth - readerConfig.horizontalPadding * 2);
-    const usableH = Math.max(260, windowHeight - 168);
-    const lineHeightPx = readerConfig.fontSize * readerConfig.lineHeight;
-    const charsPerLine = Math.max(10, Math.floor(usableW / (readerConfig.fontSize * 1.05)));
-    const linesPerScreen = Math.max(6, Math.floor(usableH / (lineHeightPx + 4)));
-    return Math.max(120, Math.min(1000, Math.floor(charsPerLine * linesPerScreen * 0.68)));
-  }, [
-    windowWidth,
-    windowHeight,
-    readerConfig.fontSize,
-    readerConfig.lineHeight,
-    readerConfig.horizontalPadding,
-  ]);
+  const handleContentAreaLayout = useCallback(
+    (e: { nativeEvent: { layout: { width: number; height: number } } }) => {
+      const { width, height } = e.nativeEvent.layout;
+      if (width <= 0 || height <= 0) return;
+      setPagedViewport((prev) =>
+        Math.abs(prev.width - width) >= 1 || Math.abs(prev.height - height) >= 1
+          ? { width, height }
+          : prev,
+      );
+    },
+    [],
+  );
 
   const displayPosts: NovelPost[] = useMemo(() => {
     if (!parsedPage || parsedPage.posts.length === 0) {
@@ -423,12 +435,63 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     return parsedPage.posts.map((post) => convertNovelPost(post, scriptConversion));
   }, [parsedPage, scriptConversion]);
 
+  const effectiveViewportWidth = pagedViewport.width > 0 ? pagedViewport.width : windowWidth;
+  const effectiveViewportHeight =
+    pagedViewport.height > 0 ? pagedViewport.height : Math.max(320, windowHeight - 90);
+
+  const firstSliceHeaderHeight = useMemo(() => {
+    const firstNonEmptyPost = displayPosts.find(
+      (p) => p.blocks && p.blocks.length > 0,
+    );
+    const firstTitle =
+      firstNonEmptyPost?.chapterTitle ||
+      convertChinese(parsedPage?.title || paramTitle || `主题 ${tid}`, scriptConversion);
+    const usableW = Math.max(160, effectiveViewportWidth - readerConfig.horizontalPadding * 2);
+    const lines = wrapTextToVisualLines(firstTitle, usableW, 13, 0, 1.06);
+    const titleLines = Math.max(1, Math.min(2, lines.length));
+    // titleLines * ~19 + gap(4) + metaLine(16) + paddingBottom(8) + marginBottom(12)
+    return titleLines * 19 + 40;
+  }, [
+    displayPosts,
+    parsedPage?.title,
+    paramTitle,
+    tid,
+    scriptConversion,
+    effectiveViewportWidth,
+    readerConfig.horizontalPadding,
+  ]);
+
+  const paginationLayout = useMemo(
+    () => ({
+      contentWidth: Math.max(160, effectiveViewportWidth - readerConfig.horizontalPadding * 2),
+      contentHeight: Math.max(
+        200,
+        effectiveViewportHeight - PAGED_PADDING_TOP - PAGED_PADDING_BOTTOM,
+      ),
+      fontSize: readerConfig.fontSize,
+      lineHeight: readerConfig.lineHeight,
+      paragraphSpacing: readerConfig.paragraphSpacing,
+      firstLineIndent: readerConfig.firstLineIndent,
+      firstSliceHeaderHeight,
+    }),
+    [
+      effectiveViewportWidth,
+      effectiveViewportHeight,
+      readerConfig.horizontalPadding,
+      readerConfig.fontSize,
+      readerConfig.lineHeight,
+      readerConfig.paragraphSpacing,
+      readerConfig.firstLineIndent,
+      firstSliceHeaderHeight,
+    ],
+  );
+
   const slices: NovelPagedSlice[] = useMemo(() => {
     if (displayPosts.length === 0) {
       return [];
     }
-    return paginateNovelBlocks(displayPosts, { charsPerPage });
-  }, [displayPosts, charsPerPage]);
+    return paginateNovelBlocks(displayPosts, { layout: paginationLayout });
+  }, [displayPosts, paginationLayout]);
 
   // Clamp pagedSliceIndex, jump to pending pid / last slice after parsedPage loads, and persist progress
   useEffect(() => {
@@ -437,31 +500,53 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     }
 
     const maxIdx = Math.max(0, slices.length - 1);
+    const curPageKey = `${tid}-${parsedPage.currentPage}-${authorOnlyRef.current}`;
     let resolvedIdx: number;
     const jumpPid = pendingJumpPidRef.current;
 
     if (jumpPid && readerConfig.readMode === 'paged') {
-      const targetSliceIdx = slices.findIndex((s) => s.postPid === jumpPid);
+      const targetSliceIdx = slices.findIndex(
+        (s) => s.postPid === jumpPid || Boolean(s.postPids?.includes(jumpPid)),
+      );
       pendingJumpPidRef.current = null;
       if (targetSliceIdx >= 0) {
         resolvedIdx = targetSliceIdx;
-        pagedSliceIndexRef.current = resolvedIdx;
-        setPagedSliceIndex(resolvedIdx);
       } else {
         resolvedIdx = 0;
-        pagedSliceIndexRef.current = 0;
-        setPagedSliceIndex(0);
       }
+      pagedSliceIndexRef.current = resolvedIdx;
+      setPagedSliceIndex(resolvedIdx);
+      const nextAnchor = getSliceAnchor(slices, resolvedIdx);
+      pagedAnchorRef.current = nextAnchor ? { pageKey: curPageKey, anchor: nextAnchor } : null;
     } else if (pendingJumpToLastSliceRef.current) {
       pendingJumpToLastSliceRef.current = false;
       resolvedIdx = maxIdx;
       pagedSliceIndexRef.current = resolvedIdx;
       setPagedSliceIndex(resolvedIdx);
+      const nextAnchor = getSliceAnchor(slices, resolvedIdx);
+      pagedAnchorRef.current = nextAnchor ? { pageKey: curPageKey, anchor: nextAnchor } : null;
+    } else if (
+      readerConfig.readMode === 'paged' &&
+      pagedAnchorRef.current?.pageKey === curPageKey &&
+      slices.length > 0
+    ) {
+      // Re-anchor to the same character offset when typography/padding/script/viewport changes
+      resolvedIdx = resolveSliceIndexByAnchor(slices, pagedAnchorRef.current.anchor);
+      if (resolvedIdx !== pagedSliceIndexRef.current) {
+        pagedSliceIndexRef.current = resolvedIdx;
+        setPagedSliceIndex(resolvedIdx);
+      }
     } else {
       resolvedIdx = Math.max(0, Math.min(pagedSliceIndexRef.current, maxIdx));
       if (resolvedIdx !== pagedSliceIndexRef.current) {
         pagedSliceIndexRef.current = resolvedIdx;
         setPagedSliceIndex(resolvedIdx);
+      }
+      if (readerConfig.readMode === 'paged' && slices.length > 0) {
+        const nextAnchor = getSliceAnchor(slices, resolvedIdx);
+        pagedAnchorRef.current = nextAnchor ? { pageKey: curPageKey, anchor: nextAnchor } : null;
+      } else if (pagedAnchorRef.current?.pageKey !== curPageKey) {
+        pagedAnchorRef.current = null;
       }
     }
 
@@ -512,12 +597,6 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       },
     );
   }, [slices, parsedPage, readerConfig.readMode, tid, paramTitle, paramAuthorName, paramFid, resolvedAuthorId, paramAuthorId]);
-
-  useEffect(() => {
-    if (readerConfig.readMode === 'paged') {
-      pagedScrollRef.current?.scrollTo({ y: 0, animated: false });
-    }
-  }, [readerConfig.readMode, pagedSliceIndex, currentPage]);
 
   // Restore scroll position once after content renders (never fight user dragging or image loads)
   const tryRestoreScroll = useCallback(() => {
@@ -598,6 +677,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         pagedSliceIndexRef.current = 0;
         setPagedSliceIndex(0);
       }
+      pagedAnchorRef.current = null;
       scrollViewRef.current?.scrollTo({ y: 0, animated: false });
       loadThreadPage(clamped, authorOnly, resolvedAuthorId, { resetPosition: !opts?.jumpToLastSlice });
     },
@@ -611,6 +691,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     setCurrentPage(1);
     pagedSliceIndexRef.current = 0;
     setPagedSliceIndex(0);
+    pagedAnchorRef.current = null;
     pendingJumpPidRef.current = null;
     pendingJumpToLastSliceRef.current = false;
     pendingScrollRatioRef.current = 0;
@@ -643,46 +724,64 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     });
   }, [tid, parsedPage, paramTitle, resolvedAuthorId, paramAuthorId, paramAuthorName, paramFid]);
 
-  const handlePrevPaged = useCallback(() => {
-    if (loading) return;
-    if (pagedSliceIndex > 0) {
-      const nextIdx = pagedSliceIndex - 1;
+  const handlePrevPaged = useCallback((): boolean => {
+    if (loading) return false;
+    const curIdx = pagedSliceIndexRef.current;
+    if (curIdx > 0) {
+      const nextIdx = curIdx - 1;
       pagedSliceIndexRef.current = nextIdx;
       setPagedSliceIndex(nextIdx);
+      const nextAnchor = getSliceAnchor(slices, nextIdx);
+      const curPageKey = `${tid}-${parsedPage?.currentPage ?? currentPage}-${authorOnlyRef.current}`;
+      pagedAnchorRef.current = nextAnchor ? { pageKey: curPageKey, anchor: nextAnchor } : null;
       const nextPid = slices[nextIdx]?.postPid;
       const rawChapter = nextPid
         ? parsedPage?.posts.find((p) => p.pid === nextPid)?.chapterTitle
         : undefined;
       persistProgress({ pagedSliceIndex: nextIdx, chapterTitle: rawChapter });
+      return true;
     } else if (currentPage > 1) {
       goToForumPage(currentPage - 1, { jumpToLastSlice: true });
+      return true;
     } else {
       Toast.show('已经是第一页了', { position: 0 });
+      return false;
     }
-  }, [loading, pagedSliceIndex, currentPage, slices, parsedPage?.posts, persistProgress, goToForumPage]);
+  }, [loading, tid, currentPage, slices, parsedPage?.currentPage, parsedPage?.posts, persistProgress, goToForumPage]);
 
-  const handleNextPaged = useCallback(() => {
-    if (loading) return;
+  const handleNextPaged = useCallback((): boolean => {
+    if (loading) return false;
     const maxP = parsedPage?.maxPage || 1;
-    if (pagedSliceIndex < slices.length - 1) {
-      const nextIdx = pagedSliceIndex + 1;
+    const curIdx = pagedSliceIndexRef.current;
+    if (curIdx < slices.length - 1) {
+      const nextIdx = curIdx + 1;
       pagedSliceIndexRef.current = nextIdx;
       setPagedSliceIndex(nextIdx);
+      const nextAnchor = getSliceAnchor(slices, nextIdx);
+      const curPageKey = `${tid}-${parsedPage?.currentPage ?? currentPage}-${authorOnlyRef.current}`;
+      pagedAnchorRef.current = nextAnchor ? { pageKey: curPageKey, anchor: nextAnchor } : null;
       const nextPid = slices[nextIdx]?.postPid;
       const rawChapter = nextPid
         ? parsedPage?.posts.find((p) => p.pid === nextPid)?.chapterTitle
         : undefined;
       persistProgress({ pagedSliceIndex: nextIdx, chapterTitle: rawChapter });
+      return true;
     } else if (currentPage < maxP) {
       goToForumPage(currentPage + 1);
+      return true;
     } else {
       Toast.show('已经是最后一页了', { position: 0 });
+      return false;
     }
-  }, [loading, pagedSliceIndex, slices, currentPage, parsedPage?.maxPage, parsedPage?.posts, persistProgress, goToForumPage]);
+  }, [loading, tid, slices, currentPage, parsedPage?.currentPage, parsedPage?.maxPage, parsedPage?.posts, persistProgress, goToForumPage]);
 
   const handleVolumePrev = useCallback(() => {
     if (readerConfig.readMode === 'paged') {
-      handlePrevPaged();
+      if (pagedTurnRef.current) {
+        pagedTurnRef.current.turnPrev();
+      } else {
+        handlePrevPaged();
+      }
       return;
     }
     const { offsetY, layoutHeight } = scrollMetricsRef.current;
@@ -700,7 +799,11 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
 
   const handleVolumeNext = useCallback(() => {
     if (readerConfig.readMode === 'paged') {
-      handleNextPaged();
+      if (pagedTurnRef.current) {
+        pagedTurnRef.current.turnNext();
+      } else {
+        handleNextPaged();
+      }
       return;
     }
     const { offsetY, contentHeight, layoutHeight } = scrollMetricsRef.current;
@@ -755,8 +858,15 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   }, []);
 
   const renderBlock = useCallback(
-    (block: NovelBlock, key: string) => {
+    (
+      block: NovelBlock,
+      key: string,
+      opts?: { isFirstInSlice?: boolean; isLastInSlice?: boolean },
+    ) => {
       const lineHeightPx = Math.round(readerConfig.fontSize * readerConfig.lineHeight);
+      const isFirst = Boolean(opts?.isFirstInSlice);
+      const isLast = Boolean(opts?.isLastInSlice);
+      const bottomGap = isLast ? 0 : readerConfig.paragraphSpacing;
 
       switch (block.type) {
         case 'heading':
@@ -769,8 +879,8 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                 lineHeight: Math.round((readerConfig.fontSize + 4) * 1.45),
                 fontWeight: '700',
                 color: colors.readerText,
-                marginTop: readerConfig.paragraphSpacing,
-                marginBottom: readerConfig.paragraphSpacing * 0.75,
+                marginTop: isFirst ? 0 : readerConfig.paragraphSpacing,
+                marginBottom: isLast ? 0 : Math.round(readerConfig.paragraphSpacing * 0.75),
               }}
             >
               {block.text}
@@ -778,9 +888,10 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
           );
 
         case 'paragraph': {
-          const textContent = readerConfig.firstLineIndent
-            ? `\u3000\u3000${block.text}`
-            : block.text;
+          const textContent =
+            readerConfig.firstLineIndent && !block.continued
+              ? `\u3000\u3000${block.text}`
+              : block.text;
           return (
             <MyText
               key={key}
@@ -789,7 +900,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                 fontSize: readerConfig.fontSize,
                 lineHeight: lineHeightPx,
                 color: colors.readerText,
-                marginBottom: readerConfig.paragraphSpacing,
+                marginBottom: bottomGap,
               }}
             >
               {textContent}
@@ -806,7 +917,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                 {
                   backgroundColor: colors.surface,
                   borderLeftColor: colors.primary,
-                  marginBottom: readerConfig.paragraphSpacing,
+                  marginBottom: bottomGap,
                 },
               ]}
             >
@@ -835,7 +946,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                 {
                   backgroundColor: revealed ? colors.surface : colors.surfaceAlt,
                   borderColor: colors.border,
-                  marginBottom: readerConfig.paragraphSpacing,
+                  marginBottom: bottomGap,
                 },
               ]}
             >
@@ -874,17 +985,48 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
             />
           );
 
-        case 'divider':
+        case 'divider': {
+          const sepVert = Math.max(6, Math.round(readerConfig.paragraphSpacing * 0.5));
+          if (block.label) {
+            return (
+              <View
+                key={key}
+                style={[
+                  styles.postSeparatorRow,
+                  {
+                    marginTop: isFirst ? 0 : sepVert,
+                    marginBottom: isLast ? 0 : sepVert,
+                  },
+                ]}
+              >
+                <View style={[styles.postSeparatorLine, { backgroundColor: colors.divider }]} />
+                <MyText
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11,
+                    color: colors.readerTextMuted,
+                    marginHorizontal: 8,
+                    maxWidth: '72%',
+                  }}
+                >
+                  {block.label}
+                </MyText>
+                <View style={[styles.postSeparatorLine, { backgroundColor: colors.divider }]} />
+              </View>
+            );
+          }
           return (
             <View
               key={key}
               style={{
                 height: 1,
                 backgroundColor: colors.divider,
-                marginVertical: readerConfig.paragraphSpacing,
+                marginTop: isFirst ? 0 : readerConfig.paragraphSpacing,
+                marginBottom: isLast ? 0 : readerConfig.paragraphSpacing,
               }}
             />
           );
+        }
 
         default:
           return null;
@@ -1084,10 +1226,15 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       setHudVisible(false);
 
       if (readerConfig.readMode === 'paged') {
-        const targetSliceIdx = slices.findIndex((s) => s.postPid === post.pid);
+        const targetSliceIdx = slices.findIndex(
+          (s) => s.postPid === post.pid || Boolean(s.postPids?.includes(post.pid)),
+        );
         if (targetSliceIdx >= 0) {
           pagedSliceIndexRef.current = targetSliceIdx;
           setPagedSliceIndex(targetSliceIdx);
+          const nextAnchor = getSliceAnchor(slices, targetSliceIdx);
+          const curPageKey = `${tid}-${parsedPage?.currentPage ?? currentPage}-${authorOnlyRef.current}`;
+          pagedAnchorRef.current = nextAnchor ? { pageKey: curPageKey, anchor: nextAnchor } : null;
           const rawChapter = parsedPage?.posts.find((p) => p.pid === post.pid)?.chapterTitle;
           persistProgress({
             pagedSliceIndex: targetSliceIdx,
@@ -1105,7 +1252,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         scrollViewRef.current?.scrollTo({ y: 0, animated: true });
       }
     },
-    [readerConfig.readMode, slices, parsedPage?.posts, persistProgress],
+    [readerConfig.readMode, tid, currentPage, slices, parsedPage?.currentPage, parsedPage?.posts, persistProgress],
   );
 
   const handleSelectTocEntry = useCallback(
@@ -1741,22 +1888,59 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       ? activeSlice?.chapterTitle
       : displayPosts.find((p) => p.chapterTitle)?.chapterTitle) || displayTitle;
 
-  const handlePagedTap = useCallback(
-    (locationX: number) => {
-      if (hudVisible) {
-        setHudVisible(false);
-        return;
-      }
-      const ratio = windowWidth > 0 ? locationX / windowWidth : 0.5;
-      if (ratio < 0.3) {
-        handlePrevPaged();
-      } else if (ratio > 0.7) {
-        handleNextPaged();
-      } else {
-        setHudVisible(true);
-      }
-    },
-    [hudVisible, windowWidth, handlePrevPaged, handleNextPaged],
+  const prevSlice = pagedSliceIndex > 0 ? slices[pagedSliceIndex - 1] : undefined;
+  const nextSlice =
+    pagedSliceIndex < slices.length - 1 ? slices[pagedSliceIndex + 1] : undefined;
+
+  const renderSliceView = useCallback(
+    (slice: NovelPagedSlice | undefined, sliceIdx: number) => (
+      <View
+        style={{
+          flex: 1,
+          paddingHorizontal: readerConfig.horizontalPadding,
+          paddingTop: PAGED_PADDING_TOP,
+          paddingBottom: PAGED_PADDING_BOTTOM,
+          backgroundColor: colors.readerBg,
+        }}
+      >
+        {slice ? (
+          <>
+            {sliceIdx === 0 ? (
+              <View style={[styles.sliceHeader, { borderBottomColor: colors.divider }]}>
+                <MyText
+                  numberOfLines={2}
+                  style={{
+                    fontSize: 13,
+                    fontWeight: '700',
+                    color: colors.readerTextMuted,
+                  }}
+                >
+                  {slice.chapterTitle || displayTitle}
+                </MyText>
+                <MyText style={{ fontSize: 11, color: colors.readerTextMuted }}>
+                  {slice.floorLabel} · {slice.authorName}
+                </MyText>
+              </View>
+            ) : null}
+            <View style={styles.sliceBody}>
+              {slice.blocks.map((block, bIdx) =>
+                renderBlock(block, `slice-${sliceIdx}-${bIdx}`, {
+                  isFirstInSlice: bIdx === 0,
+                  isLastInSlice: bIdx === slice.blocks.length - 1,
+                }),
+              )}
+            </View>
+          </>
+        ) : (
+          <View style={styles.centerBox}>
+            <MyText style={{ color: colors.readerTextMuted }}>
+              {authorOnly ? '当前页暂无作者楼层内容，可尝试关闭“只看作者”或翻页' : '暂无正文内容'}
+            </MyText>
+          </View>
+        )}
+      </View>
+    ),
+    [readerConfig.horizontalPadding, colors.readerBg, colors.divider, colors.readerTextMuted, displayTitle, renderBlock, authorOnly],
   );
 
   const renderErrorOrAccessDenied = (reason: string, isAuthError: boolean) => (
@@ -1837,7 +2021,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       />
 
       {/* Reader Content */}
-      <View style={styles.contentArea}>
+      <View style={styles.contentArea} onLayout={handleContentAreaLayout}>
         {loading && !parsedPage ? (
           <View style={styles.centerBox}>
             <ActivityIndicator size="large" color={colors.primary} />
@@ -1850,60 +2034,32 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         ) : errorMsg && !parsedPage ? (
           renderErrorOrAccessDenied(errorMsg, false)
         ) : readerConfig.readMode === 'paged' ? (
-          <ScrollView
-            ref={pagedScrollRef}
-            style={styles.pagedContainer}
-            contentContainerStyle={{ flexGrow: 1 }}
-            bounces={false}
-            showsVerticalScrollIndicator={false}
-          >
-            <Pressable
-              style={styles.pagedInner}
-              onPress={(e) => handlePagedTap(e.nativeEvent.locationX)}
-            >
-              <View
-                style={{
-                  flex: 1,
-                  paddingHorizontal: readerConfig.horizontalPadding,
-                  paddingTop: 18,
-                  paddingBottom: 20,
-                }}
-              >
-                {activeSlice ? (
-                  <>
-                    {pagedSliceIndex === 0 ? (
-                      <View style={[styles.sliceHeader, { borderBottomColor: colors.divider }]}>
-                        <MyText
-                          numberOfLines={2}
-                          style={{
-                            fontSize: 13,
-                            fontWeight: '700',
-                            color: colors.readerTextMuted,
-                          }}
-                        >
-                          {activeSlice.chapterTitle || displayTitle}
-                        </MyText>
-                        <MyText style={{ fontSize: 11, color: colors.readerTextMuted }}>
-                          {activeSlice.floorLabel} · {activeSlice.authorName}
-                        </MyText>
-                      </View>
-                    ) : null}
-                    <View style={styles.sliceBody}>
-                      {activeSlice.blocks.map((block, bIdx) =>
-                        renderBlock(block, `slice-${pagedSliceIndex}-${bIdx}`),
-                      )}
-                    </View>
-                  </>
-                ) : (
-                  <View style={styles.centerBox}>
-                    <MyText style={{ color: colors.readerTextMuted }}>
-                      {authorOnly ? '当前页暂无作者楼层内容，可尝试关闭“只看作者”或翻页' : '暂无正文内容'}
-                    </MyText>
-                  </View>
-                )}
-              </View>
-            </Pressable>
-          </ScrollView>
+          <NovelPagedTurnView
+            ref={pagedTurnRef}
+            viewportWidth={effectiveViewportWidth}
+            sliceKey={`${currentPage}-${pagedSliceIndex}-${slices.length}`}
+            pageKey={`${tid}-${currentPage}-${authorOnly}`}
+            isLoading={loading}
+            hudVisible={hudVisible}
+            backgroundColor={colors.readerBg}
+            textMutedColor={colors.readerTextMuted}
+            borderColor={colors.border}
+            hasLocalPrev={Boolean(prevSlice)}
+            hasLocalNext={Boolean(nextSlice)}
+            canGoPrevForumPage={currentPage > 1}
+            canGoNextForumPage={currentPage < maxPage}
+            currentPage={currentPage}
+            maxPage={maxPage}
+            renderPrevSlice={() => renderSliceView(prevSlice, pagedSliceIndex - 1)}
+            renderCurrentSlice={() => renderSliceView(activeSlice, pagedSliceIndex)}
+            renderNextSlice={() => renderSliceView(nextSlice, pagedSliceIndex + 1)}
+            onCommitPrev={handlePrevPaged}
+            onCommitNext={handleNextPaged}
+            onBoundaryPrev={() => Toast.show('已经是第一页了', { position: 0 })}
+            onBoundaryNext={() => Toast.show('已经是最后一页了', { position: 0 })}
+            onToggleHud={() => setHudVisible((prev) => !prev)}
+            onDismissHud={() => setHudVisible(false)}
+          />
         ) : (
           <ScrollView
             ref={scrollViewRef}
@@ -3121,6 +3277,15 @@ const styles = StyleSheet.create({
   pagedInner: {
     flex: 1,
   },
+  postSeparatorRow: {
+    height: 22,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  postSeparatorLine: {
+    flex: 1,
+    height: StyleSheet.hairlineWidth,
+  },
   sliceHeader: {
     paddingBottom: 8,
     marginBottom: 12,
@@ -3141,6 +3306,8 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 16,
     borderWidth: 1,
+    zIndex: 20,
+    elevation: 6,
   },
   statusStrip: {
     height: 26,

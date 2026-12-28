@@ -39,9 +39,8 @@ const AboutScreen: React.FC<{navigation: any}> = ({navigation}) => {
     }
   };
 
-  const rawVersion = Application.nativeApplicationVersion ?? '1.0.0';
-  const displayVersion =
-    rawVersion === '1.0.0' || rawVersion === '1.0' ? 'v1.0' : `v${rawVersion}`;
+  const rawVersion = Application.nativeApplicationVersion ?? '1.1.0';
+  const displayVersion = `v${rawVersion.replace(/^(\d+\.\d+)\.0$/, '$1')}`;
 
   const aboutOptions: Options = [
     {

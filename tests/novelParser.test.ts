@@ -7,6 +7,7 @@ import {
   extractChapterTitle,
   extractFloorSnippet,
   filterAndOrderTocEntries,
+  getSliceAnchor,
   isCompletedNovelThread,
   normalizeFloorLabel,
   paginateNovelBlocks,
@@ -16,8 +17,11 @@ import {
   parseNovelThreadPage,
   parseOpPostOrdinalQuery,
   resolveOpPostTarget,
+  resolveSliceIndexByAnchor,
   resolveTocQuickJumpEntry,
   shouldUseDocCache,
+  wrapTextToVisualLines,
+  type NovelPaginationLayout,
 } from '../src/utils/novelParser';
 import { NO_CACHE_LIST, buildFindPostUrl, buildForumListUrl } from '../src/constants/urls';
 import type { NovelBlock, NovelPost } from '../src/constants/types';
@@ -874,5 +878,468 @@ describe('novelParser - completion filter, sort URLs, TOC & OP-floor fallback', 
     assert.deepEqual(buildCompactOrdinals(12, 12), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     assert.deepEqual(buildCompactOrdinals(10, 25), [1, 2, 8, 9, 10, 11, 12, 24, 25]);
     assert.deepEqual(buildCompactOrdinals(undefined, 20), [1, 2, 3, 19, 20]);
+  });
+});
+
+describe('novelParser - layout-aware pagination (half-screen fix)', () => {
+  const estimateSliceHeight = (sliceBlocks: NovelBlock[], layout: NovelPaginationLayout): number => {
+    const lineHeightPx = Math.round(layout.fontSize * layout.lineHeight);
+    let total = 0;
+    for (let i = 0; i < sliceBlocks.length; i++) {
+      const b = sliceBlocks[i];
+      const isFirst = i === 0;
+      const isLast = i === sliceBlocks.length - 1;
+      if (b.type === 'paragraph') {
+        const indentPx = layout.firstLineIndent && !b.continued ? layout.fontSize * 2.08 : 0;
+        const lines = wrapTextToVisualLines(b.text, layout.contentWidth, layout.fontSize, indentPx, 1.025);
+        total += lines.length * lineHeightPx + (isLast ? 0 : layout.paragraphSpacing);
+      } else if (b.type === 'heading') {
+        const hSize = layout.fontSize + 4;
+        const hLine = Math.round(hSize * 1.45);
+        const lines = wrapTextToVisualLines(b.text, layout.contentWidth, hSize, 0, 1.06);
+        total +=
+          (isFirst ? 0 : layout.paragraphSpacing) +
+          lines.length * hLine +
+          (isLast ? 0 : Math.round(layout.paragraphSpacing * 0.75));
+      } else if (b.type === 'quote') {
+        const qSize = Math.max(13, layout.fontSize - 1);
+        const qLine = Math.round(qSize * layout.lineHeight);
+        const lines = wrapTextToVisualLines(b.text, Math.max(80, layout.contentWidth - 27), qSize, 0, 1.025);
+        total += 16 + lines.length * qLine + (isLast ? 0 : layout.paragraphSpacing);
+      } else if (b.type === 'spoiler') {
+        total += 42 + (isLast ? 0 : layout.paragraphSpacing);
+      } else if (b.type === 'divider') {
+        if (b.label) {
+          const sepV = Math.max(6, Math.round(layout.paragraphSpacing * 0.5));
+          total += (isFirst ? 0 : sepV) + 22 + (isLast ? 0 : sepV);
+        } else {
+          total += (isFirst ? 0 : layout.paragraphSpacing) + 1 + (isLast ? 0 : layout.paragraphSpacing);
+        }
+      } else if (b.type === 'image') {
+        const reserve = Math.min(Math.max(150, Math.round((layout.contentHeight - 12) * 0.45)), 260);
+        total += (isFirst ? 0 : 10) + reserve + (isLast ? 0 : 10);
+      }
+    }
+    return total;
+  };
+
+  it('fills dense CJK prose near full screen on Xiaomi 15 metrics without clipping', () => {
+    const xiaomiLayout: NovelPaginationLayout = {
+      contentWidth: 369.2 - 44, // 325.2dp
+      contentHeight: 755 - 26,  // 729dp
+      fontSize: 18,
+      lineHeight: 1.75,
+      paragraphSpacing: 14,
+      firstLineIndent: true,
+      firstSliceHeaderHeight: 0,
+    };
+
+    const p1 = '如果「每嘆一口氣幸福就會溜走一分」的說法是真的，那我在這短短的時間裡就已經弄丟兩份幸福了。在思考如何變幸福的未來時反而失去幸福，這也太諷刺到讓人想笑了。';
+    const p2 = '無論再怎麼想，志願調查表的空白看來都填不滿，明天也只能找老師商量了。就在我懷著低落的心情抬起頭的那一刻，視線前方映入一道陌生的身影，目光頓時被牢牢吸了過去。';
+    const p3 = '「……好漂亮的人。」';
+    const p4 = '浮現在腦海裡的詞句，就這樣輕輕從嘴角溜了出來。';
+    const p5 = '那個人站在窗邊逆光的位置，微風輕輕拂過她柔順的長髮，彷彿連周遭的空氣都安靜了下來。我忍不住屏住呼吸，心跳在胸口悄然加速，就這樣呆呆地望著她看了好一會兒。直到對方似乎察覺到我的視線，緩緩轉過頭露出略顯困惑卻依舊溫柔的微笑時，我才猛然回神。夕陽把走廊染成淡淡的琥珀色，細小的塵埃在光束裡緩緩浮動，彷彿整個世界都只剩下她與我。';
+    const p6 = '糟糕，被發現我在發呆盯著她看了！我的臉頰瞬間燒了起來，連忙低下頭假裝專心盯著桌上那張依舊一片空白的志願調查表。可是心臟依舊撲通撲通地狂跳不停，耳根也熱得像是要冒出蒸氣一樣，剛才那個畫面根本沒辦法從腦海裡抹去。';
+
+    const originalParagraphs = [p1, p2, p3, p4, p5, p6];
+    const slices = paginateNovelBlocks(
+      [
+        {
+          pid: '1',
+          floorLabel: '1#',
+          authorId: '1',
+          authorName: 'A',
+          postDate: '',
+          blocks: originalParagraphs.map((text) => ({ type: 'paragraph', text })),
+        },
+      ],
+      { layout: xiaomiLayout },
+    );
+
+    assert.ok(slices.length >= 2);
+    const slice0H = estimateSliceHeight(slices[0].blocks, xiaomiLayout);
+    assert.ok(
+      slice0H >= xiaomiLayout.contentHeight * 0.88,
+      `Expected slice 0 to fill >= 88% of ${xiaomiLayout.contentHeight}dp, got ${slice0H}dp`,
+    );
+    assert.ok(
+      slice0H <= xiaomiLayout.contentHeight,
+      `Expected slice 0 height ${slice0H}dp <= ${xiaomiLayout.contentHeight}dp`,
+    );
+
+    // Continuation chunk should be marked continued=true and reconstruct losslessly
+    assert.ok(
+      slices.slice(1).some((s) => s.blocks.some((b) => b.type === 'paragraph' && b.continued === true)),
+    );
+    const joined = slices
+      .flatMap((s) => s.blocks)
+      .filter((b): b is Extract<NovelBlock, { type: 'paragraph' }> => b.type === 'paragraph')
+      .map((b) => b.text)
+      .join('');
+    assert.equal(joined, originalParagraphs.join(''));
+  });
+
+  it('prevents short dialogue paragraphs from overflowing on MuMu metrics', () => {
+    const mumuLayout: NovelPaginationLayout = {
+      contentWidth: 640 - 44,
+      contentHeight: 1138 - 24 - 26 - 26,
+      fontSize: 18,
+      lineHeight: 1.75,
+      paragraphSpacing: 14,
+      firstLineIndent: true,
+      firstSliceHeaderHeight: 59,
+    };
+
+    const dialogueBlocks: NovelBlock[] = Array.from({ length: 45 }, (_, i) => ({
+      type: 'paragraph',
+      text: `「第${i + 1}句短对话。」`,
+    }));
+
+    const slices = paginateNovelBlocks(
+      [
+        {
+          pid: '10',
+          floorLabel: '1#',
+          authorId: '1',
+          authorName: 'A',
+          postDate: '',
+          blocks: dialogueBlocks,
+        },
+      ],
+      { layout: mumuLayout },
+    );
+
+    assert.ok(slices.length >= 2);
+    for (let i = 0; i < slices.length; i++) {
+      const reserve = i === 0 ? mumuLayout.firstSliceHeaderHeight! : 0;
+      const h = estimateSliceHeight(slices[i].blocks, mumuLayout);
+      assert.ok(
+        h <= mumuLayout.contentHeight - reserve,
+        `Slice ${i} overflowed: ${h}dp > ${mumuLayout.contentHeight - reserve}dp`,
+      );
+    }
+    // Slice 1 should fill near the bottom too (>= 85%)
+    const slice1H = estimateSliceHeight(slices[1].blocks, mumuLayout);
+    assert.ok(slice1H >= mumuLayout.contentHeight * 0.85, `Expected slice 1 >= 85%, got ${slice1H}`);
+  });
+
+  it('handles kinsoku, ASCII word wrapping, explicit newlines, and surrogate pairs safely', () => {
+    const line1 = '如果「每嘆一口氣幸福就會溜走一分」的說法是真的。';
+    const wrapped = wrapTextToVisualLines(line1, 325.2, 18, 36, 1.0);
+    assert.ok(wrapped.length >= 2);
+    // Closing bracket should not start line 2
+    assert.notEqual(line1[wrapped[1].start], '」');
+
+    const english = 'Hello White Kerning world!';
+    const engWrapped = wrapTextToVisualLines(english, 110, 18, 0, 1.0);
+    for (const span of engWrapped) {
+      assert.ok(span.end > span.start);
+    }
+    // Ensure "Kerning" wasn't split mid-word when wrapping
+    const pieces = engWrapped.map((s) => english.slice(s.start, s.end));
+    assert.ok(pieces.some((p) => p.includes('Kerning')));
+
+    // Real MuMu fontSize=22 regression: line with 25 CJK chars + 2 full-width indent must wrap to 2 lines
+    const mumu22 = wrapTextToVisualLines(
+      '开始把女性当作恋爱对象看待，已经是很久以前的事了。',
+      640 - 44,
+      22,
+      22 * 2.08,
+      1.025,
+    );
+    assert.equal(mumu22.length, 2);
+
+    const emojiText = '前文😀😁😂🤣😃😄😅😆後文';
+    const emojiWrapped = wrapTextToVisualLines(emojiText, 72, 18, 0, 1.0);
+    for (const span of emojiWrapped) {
+      const part = emojiText.slice(span.start, span.end);
+      // No lone UTF-16 surrogates created at slice boundaries
+      assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(part));
+    }
+
+    const nlText = '第一行\n第二行\n第三行';
+    const nlWrapped = wrapTextToVisualLines(nlText, 300, 18, 0, 1.0);
+    assert.equal(nlWrapped.length, 3);
+    assert.equal(nlText.slice(nlWrapped[0].start, nlWrapped[0].end), '第一行');
+    assert.equal(nlWrapped[0].hasNewline, true);
+  });
+
+  it('packs consecutive short posts with labeled dividers, counts spoilers collapsed, and avoids orphan headings', () => {
+    const layout: NovelPaginationLayout = {
+      contentWidth: 325,
+      contentHeight: 700,
+      fontSize: 18,
+      lineHeight: 1.75,
+      paragraphSpacing: 14,
+      firstLineIndent: true,
+      firstSliceHeaderHeight: 59,
+    };
+
+    const posts: NovelPost[] = [
+      {
+        pid: 'p1',
+        floorLabel: '1#',
+        authorId: '1',
+        authorName: '楼主',
+        postDate: '',
+        blocks: [
+          { type: 'paragraph', text: '短开场白。' },
+          { type: 'spoiler', text: '长剧透内容'.repeat(200) },
+        ],
+      },
+      {
+        pid: 'p2',
+        floorLabel: '2#',
+        authorId: '2',
+        authorName: '读者',
+        postDate: '',
+        blocks: [{ type: 'paragraph', text: '非常好看，感谢分享！' }],
+      },
+    ];
+
+    const slices = paginateNovelBlocks(posts, { layout });
+    assert.equal(slices.length, 1);
+    assert.deepEqual(slices[0].postPids, ['p1', 'p2']);
+    assert.ok(slices[0].blocks.some((b) => b.type === 'divider' && b.label === '2# · 读者'));
+
+    // Orphan heading guard: heading should move to next slice with its paragraph
+    const orphanSlices = paginateNovelBlocks(
+      [
+        {
+          pid: 'h1',
+          floorLabel: '1#',
+          authorId: '1',
+          authorName: 'A',
+          postDate: '',
+          blocks: [
+            { type: 'paragraph', text: '填充段落。'.repeat(65) },
+            { type: 'heading', text: '新章节标题' },
+            { type: 'paragraph', text: '章节正文第一段。'.repeat(10) },
+          ],
+        },
+      ],
+      { layout: { ...layout, firstSliceHeaderHeight: 0, contentHeight: 400 } },
+    );
+    assert.ok(orphanSlices.length >= 2);
+    for (const s of orphanSlices) {
+      assert.notEqual(s.blocks[s.blocks.length - 1].type, 'heading');
+    }
+  });
+
+  it('scales past the legacy 1000-char cap on tablets and handles edge cases without looping', () => {
+    const tabletLayout: NovelPaginationLayout = {
+      contentWidth: 740,
+      contentHeight: 1180,
+      fontSize: 18,
+      lineHeight: 1.75,
+      paragraphSpacing: 14,
+      firstLineIndent: true,
+      firstSliceHeaderHeight: 0,
+    };
+    const longProse = 'あ'.repeat(3000);
+    const tabletSlices = paginateNovelBlocks(
+      [{ pid: 't1', floorLabel: '1#', authorId: '1', authorName: 'A', postDate: '', blocks: [{ type: 'paragraph', text: longProse }] }],
+      { layout: tabletLayout },
+    );
+    assert.ok(tabletSlices[0].charCount > 1100, `Expected > 1100 chars on tablet, got ${tabletSlices[0].charCount}`);
+
+    // Empty posts & empty blocks
+    assert.deepEqual(paginateNovelBlocks([], { layout: tabletLayout }), []);
+    assert.deepEqual(
+      paginateNovelBlocks([{ pid: 'e', floorLabel: '1#', authorId: '1', authorName: 'A', postDate: '', blocks: [] }], {
+        layout: tabletLayout,
+      }),
+      [],
+    );
+
+    // Tiny viewport terminates cleanly
+    const tinySlices = paginateNovelBlocks(
+      [
+        {
+          pid: 's',
+          floorLabel: '1#',
+          authorId: '1',
+          authorName: 'A',
+          postDate: '',
+          blocks: [
+            { type: 'quote', text: '引文'.repeat(40) },
+            { type: 'paragraph', text: '正文'.repeat(40) },
+          ],
+        },
+      ],
+      {
+        layout: {
+          contentWidth: 120,
+          contentHeight: 80,
+          fontSize: 20,
+          lineHeight: 1.8,
+          paragraphSpacing: 10,
+          firstLineIndent: true,
+        },
+      },
+    );
+    assert.ok(tinySlices.length > 1);
+  });
+
+  it('never orphans a labeled divider, skips empty-only posts, reserves image top margin, and re-anchors across typography changes', () => {
+    const baseLayout: NovelPaginationLayout = {
+      contentWidth: 325.2,
+      contentHeight: 729,
+      fontSize: 18,
+      lineHeight: 1.75,
+      paragraphSpacing: 14,
+      firstLineIndent: true,
+      firstSliceHeaderHeight: 78,
+    };
+
+    const posts: NovelPost[] = [
+      {
+        pid: 'p1',
+        floorLabel: '1#',
+        authorId: '1',
+        authorName: 'A',
+        postDate: '',
+        blocks: [{ type: 'paragraph', text: '测试内容。'.repeat(70) }],
+      },
+      {
+        pid: 'p2',
+        floorLabel: '2#',
+        authorId: '2',
+        authorName: 'B',
+        postDate: '',
+        blocks: [
+          { type: 'heading', text: '这是一个非常非常非常非常非常长的两行章节标题测试内容' },
+          { type: 'paragraph', text: '二楼正文第一段。'.repeat(12) },
+        ],
+      },
+      {
+        pid: 'p3',
+        floorLabel: '3#',
+        authorId: '3',
+        authorName: 'Empty',
+        postDate: '',
+        blocks: [{ type: 'paragraph', text: '' }],
+      },
+      {
+        pid: 'p4',
+        floorLabel: '4#',
+        authorId: '4',
+        authorName: 'Img',
+        postDate: '',
+        blocks: [{ type: 'image', url: 'https://example.com/a.jpg' }],
+      },
+    ];
+
+    for (const h of [400, 440, 450, 460, 500, 620, 729]) {
+      const slices = paginateNovelBlocks(posts, {
+        layout: { ...baseLayout, contentHeight: h },
+      });
+      for (const s of slices) {
+        assert.notEqual(
+          s.blocks[s.blocks.length - 1]?.type,
+          'divider',
+          `Found orphan divider at contentHeight=${h}`,
+        );
+        assert.ok(
+          !s.postPids?.includes('p3'),
+          `Empty post p3 should never appear in postPids at contentHeight=${h}`,
+        );
+      }
+      const p2Slices = slices.filter((s) => s.postPids?.includes('p2'));
+      assert.ok(p2Slices.length >= 1);
+      assert.ok(
+        p2Slices[0].blocks.some((b) => b.type === 'heading'),
+        `First slice referencing p2 must contain p2 heading at contentHeight=${h}`,
+      );
+    }
+
+    const imgSlices = paginateNovelBlocks(
+      [
+        {
+          pid: 'img1',
+          floorLabel: '1#',
+          authorId: '1',
+          authorName: 'A',
+          postDate: '',
+          blocks: [
+            { type: 'image', url: 'https://example.com/1.jpg' },
+            { type: 'paragraph', text: '图片说明正文。'.repeat(50) },
+          ],
+        },
+      ],
+      { layout: { ...baseLayout, firstSliceHeaderHeight: 0, contentHeight: 600 } },
+    );
+    const slice0H = estimateSliceHeight(imgSlices[0].blocks, {
+      ...baseLayout,
+      firstSliceHeaderHeight: 0,
+      contentHeight: 600,
+    });
+    // estimateSliceHeight uses isFirst ? 0 : 10, so add actual 10dp top margin of NovelInlineImage
+    assert.ok(slice0H + 10 <= 600, `Image slice overflowed: ${slice0H + 10} > 600`);
+
+    const prosePosts: NovelPost[] = [
+      {
+        pid: 'n1',
+        floorLabel: '1#',
+        authorId: '1',
+        authorName: 'A',
+        postDate: '',
+        blocks: Array.from({ length: 40 }, (_, i) => ({
+          type: 'paragraph' as const,
+          text: `第${i + 1}段正文，用于验证调整字号和行距时阅读位置不会跳跃。`,
+        })),
+      },
+    ];
+    const slices19 = paginateNovelBlocks(prosePosts, {
+      layout: { ...baseLayout, contentWidth: 596, contentHeight: 1062, fontSize: 19, firstSliceHeaderHeight: 59 },
+    });
+    const slices28 = paginateNovelBlocks(prosePosts, {
+      layout: { ...baseLayout, contentWidth: 596, contentHeight: 1062, fontSize: 28, firstSliceHeaderHeight: 59 },
+    });
+    const slices14 = paginateNovelBlocks(prosePosts, {
+      layout: { ...baseLayout, contentWidth: 596, contentHeight: 1062, fontSize: 14, firstSliceHeaderHeight: 59 },
+    });
+    const targetIdx19 = Math.min(1, slices19.length - 1);
+    const anchor = getSliceAnchor(slices19, targetIdx19);
+    assert.ok(anchor);
+    const idx28 = resolveSliceIndexByAnchor(slices28, anchor);
+    const idx14 = resolveSliceIndexByAnchor(slices14, anchor);
+    assert.equal(resolveSliceIndexByAnchor(slices19, anchor), targetIdx19);
+    const startSnippet = (slices19[targetIdx19].blocks[0] as Extract<NovelBlock, { type: 'paragraph' }>).text.slice(0, 6);
+    assert.ok(
+      slices28[idx28].blocks.some((b) => 'text' in b && b.text.includes(startSnippet)),
+      `28px anchor slice missed "${startSnippet}"`,
+    );
+    assert.ok(
+      slices14[idx14].blocks.some((b) => 'text' in b && b.text.includes(startSnippet)),
+      `14px anchor slice missed "${startSnippet}"`,
+    );
+
+    // Zero-char image slice anchor lands directly on that image slice
+    const imgOnlySlices = paginateNovelBlocks(
+      [
+        {
+          pid: 'picA',
+          floorLabel: '1#',
+          authorId: '1',
+          authorName: 'A',
+          postDate: '',
+          blocks: [{ type: 'paragraph', text: '前文。'.repeat(120) }],
+        },
+        {
+          pid: 'picB',
+          floorLabel: '2#',
+          authorId: '2',
+          authorName: 'B',
+          postDate: '',
+          blocks: [{ type: 'image', url: 'https://example.com/only.jpg' }],
+        },
+      ],
+      { layout: { ...baseLayout, contentHeight: 350 } },
+    );
+    const picBIdx = imgOnlySlices.findIndex((s) => s.postPid === 'picB');
+    assert.ok(picBIdx >= 0);
+    const picBAnchor = getSliceAnchor(imgOnlySlices, picBIdx);
+    assert.equal(resolveSliceIndexByAnchor(imgOnlySlices, picBAnchor), picBIdx);
   });
 });

@@ -1211,10 +1211,679 @@ function splitLongText(text: string, maxChars: number): string[] {
   return chunks;
 }
 
+export interface NovelPaginationLayout {
+  contentWidth: number;
+  contentHeight: number;
+  fontSize: number;
+  lineHeight: number;
+  paragraphSpacing: number;
+  firstLineIndent: boolean;
+  firstSliceHeaderHeight?: number;
+}
+
+interface VisualLineSpan {
+  start: number;
+  end: number;
+  hasNewline?: boolean;
+}
+
+const NO_LINE_START_CHARS = new Set(
+  '。，、；：？！）」』】》〉〕—…·～.,:;?!)]}’”'.split(''),
+);
+const NO_LINE_END_CHARS = new Set('（「『【《〈〔([{#‘“'.split(''));
+
+function isAsciiWordCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x30 && cp <= 0x39) ||
+    (cp >= 0x41 && cp <= 0x5a) ||
+    (cp >= 0x61 && cp <= 0x7a)
+  );
+}
+
+export function estimateCharWidthPx(
+  codePoint: number,
+  fontSize: number,
+  widthScale: number = 1,
+): number {
+  const size = Math.max(8, fontSize) * widthScale;
+  if (codePoint === 0x0d || codePoint === 0x0a) {
+    return 0;
+  }
+  if (codePoint === 0x20 || codePoint === 0x09) {
+    return size * 0.34;
+  }
+  if (
+    codePoint === 0x3000 ||
+    (codePoint >= 0x1100 && codePoint <= 0x11ff) ||
+    (codePoint >= 0x2013 && codePoint <= 0x2027) ||
+    (codePoint >= 0x2500 && codePoint <= 0x257f) ||
+    (codePoint >= 0x2e80 && codePoint <= 0xa4cf) ||
+    (codePoint >= 0xac00 && codePoint <= 0xd7af) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0xfe10 && codePoint <= 0xfe6f) ||
+    (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+    (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+    (codePoint >= 0x1f000 && codePoint <= 0x1ffff) ||
+    (codePoint >= 0x20000 && codePoint <= 0x3fffd)
+  ) {
+    return size * 1.0;
+  }
+  if (codePoint === 0x4d || codePoint === 0x57 || codePoint === 0x6d || codePoint === 0x77) {
+    return size * 0.82;
+  }
+  if (
+    codePoint === 0x69 ||
+    codePoint === 0x6c ||
+    codePoint === 0x49 ||
+    codePoint === 0x6a ||
+    codePoint === 0x74 ||
+    codePoint === 0x66 ||
+    codePoint === 0x72 ||
+    codePoint === 0x2e ||
+    codePoint === 0x2c ||
+    codePoint === 0x3a ||
+    codePoint === 0x3b ||
+    codePoint === 0x21 ||
+    codePoint === 0x27 ||
+    codePoint === 0x7c ||
+    codePoint === 0x28 ||
+    codePoint === 0x29 ||
+    codePoint === 0x5b ||
+    codePoint === 0x5d
+  ) {
+    return size * 0.36;
+  }
+  if (codePoint === 0x25 || codePoint === 0x40 || codePoint === 0x23) {
+    return size * 0.85;
+  }
+  if (codePoint >= 0x41 && codePoint <= 0x5a) {
+    return size * 0.66;
+  }
+  if (codePoint >= 0x21 && codePoint <= 0x7e) {
+    return size * 0.56;
+  }
+  return size * 0.68;
+}
+
+export function wrapTextToVisualLines(
+  text: string,
+  maxWidth: number,
+  fontSize: number,
+  firstLineIndentPx: number = 0,
+  widthScale: number = 1,
+): VisualLineSpan[] {
+  if (!text) {
+    return [{ start: 0, end: 0 }];
+  }
+  const safeMaxWidth = Math.max(fontSize * 2, maxWidth);
+  const lines: VisualLineSpan[] = [];
+
+  let i = 0;
+  let lineStart = 0;
+  let lineWidth = 0;
+  let lineChars = 0;
+  let lineIdx = 0;
+  let prevCharStart = 0;
+  let prevCp = -1;
+  let lastWordBreak = -1;
+
+  while (i < text.length) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+
+    if (cp === 0x0a) {
+      lines.push({ start: lineStart, end: i, hasNewline: true });
+      i += step;
+      lineStart = i;
+      lineWidth = 0;
+      lineChars = 0;
+      lineIdx += 1;
+      prevCharStart = i;
+      prevCp = -1;
+      lastWordBreak = -1;
+      continue;
+    }
+
+    const chW = estimateCharWidthPx(cp, fontSize, widthScale);
+    const lineLimit =
+      lineIdx === 0
+        ? Math.max(fontSize * 1.5, safeMaxWidth - firstLineIndentPx)
+        : safeMaxWidth;
+
+    if (lineChars > 0 && lineWidth + chW > lineLimit + 0.01) {
+      let wrapAt = i;
+      const ch = String.fromCodePoint(cp);
+      const prevCh = prevCp >= 0 ? String.fromCodePoint(prevCp) : '';
+
+      if (
+        NO_LINE_START_CHARS.has(ch) &&
+        lineChars >= 2 &&
+        prevCharStart > lineStart &&
+        !NO_LINE_END_CHARS.has(prevCh)
+      ) {
+        wrapAt = prevCharStart;
+      } else if (
+        isAsciiWordCodePoint(cp) &&
+        prevCp >= 0 &&
+        isAsciiWordCodePoint(prevCp) &&
+        lastWordBreak > lineStart
+      ) {
+        wrapAt = lastWordBreak;
+      }
+
+      lines.push({ start: lineStart, end: wrapAt });
+      lineStart = wrapAt;
+      i = wrapAt;
+      lineWidth = 0;
+      lineChars = 0;
+      lineIdx += 1;
+      prevCharStart = wrapAt;
+      prevCp = -1;
+      lastWordBreak = -1;
+      continue;
+    }
+
+    if (isAsciiWordCodePoint(cp) && (prevCp < 0 || !isAsciiWordCodePoint(prevCp))) {
+      lastWordBreak = i;
+    }
+
+    lineWidth += chW;
+    lineChars += 1;
+    prevCharStart = i;
+    prevCp = cp;
+    i += step;
+  }
+
+  if (lineStart < text.length || lines.length === 0) {
+    lines.push({ start: lineStart, end: text.length });
+  }
+  return lines;
+}
+
+export interface NovelSliceAnchor {
+  postPid: string;
+  globalCharOffset: number;
+}
+
+export function getSliceAnchor(
+  slices: NovelPagedSlice[],
+  sliceIndex: number,
+): NovelSliceAnchor | null {
+  if (!slices || slices.length === 0) {
+    return null;
+  }
+  const idx = Math.max(0, Math.min(slices.length - 1, sliceIndex));
+  let globalCharOffset = 0;
+  for (let i = 0; i < idx; i += 1) {
+    globalCharOffset += Math.max(0, slices[i].charCount || 0);
+  }
+  return {
+    postPid: slices[idx].postPid,
+    globalCharOffset,
+  };
+}
+
+export function resolveSliceIndexByAnchor(
+  slices: NovelPagedSlice[],
+  anchor: NovelSliceAnchor | null,
+): number {
+  if (!slices || slices.length === 0 || !anchor) {
+    return 0;
+  }
+  const targetOffset = Math.max(0, anchor.globalCharOffset);
+  if (targetOffset === 0) {
+    const matched = slices.findIndex(
+      (s) => s.postPid === anchor.postPid || Boolean(s.postPids?.includes(anchor.postPid)),
+    );
+    return matched >= 0 ? matched : 0;
+  }
+
+  let acc = 0;
+  for (let i = 0; i < slices.length; i += 1) {
+    const slice = slices[i];
+    const count = Math.max(0, slice.charCount || 0);
+    if (count === 0) {
+      if (acc === targetOffset && (slice.postPid === anchor.postPid || Boolean(slice.postPids?.includes(anchor.postPid)))) {
+        return i;
+      }
+      continue;
+    }
+    if (acc + count > targetOffset) {
+      return i;
+    }
+    acc += count;
+  }
+  return Math.max(0, slices.length - 1);
+}
+
+function hasRenderableNovelBlock(blocks: NovelBlock[] | undefined): boolean {
+  if (!blocks || blocks.length === 0) {
+    return false;
+  }
+  return blocks.some((b) => {
+    if (b.type === 'paragraph' || b.type === 'quote') {
+      return b.text.length > 0;
+    }
+    if (b.type === 'heading' || b.type === 'spoiler') {
+      return b.text.length > 0;
+    }
+    return b.type === 'image';
+  });
+}
+
+function paginateNovelBlocksByLayout(
+  posts: NovelPost[],
+  layout: NovelPaginationLayout,
+): NovelPagedSlice[] {
+  const fontSize = Math.max(12, Math.min(36, layout.fontSize || 18));
+  const lineHeightMult = Math.max(1.2, Math.min(2.6, layout.lineHeight || 1.75));
+  const paragraphSpacing = Math.max(0, Math.min(48, layout.paragraphSpacing ?? 14));
+  const lineHeightPx = Math.round(fontSize * lineHeightMult);
+  const contentWidth = Math.max(160, layout.contentWidth);
+  const usableHeight = Math.max(lineHeightPx * 4, layout.contentHeight - 12);
+  const firstSliceHeaderHeight = Math.max(0, layout.firstSliceHeaderHeight ?? 78);
+  const firstLineIndent = Boolean(layout.firstLineIndent);
+  const bodyWidthScale = 1.025;
+  const headingWidthScale = 1.06;
+  const indentWidthPx = fontSize * 2.08;
+
+  const slices: NovelPagedSlice[] = [];
+  let currentBlocks: NovelBlock[] = [];
+  let currentChars = 0;
+  let currentContentHeight = 0;
+  let lastTrailingMargin = 0;
+  let currentMetaPost: NovelPost | null = null;
+  let currentPostPids: string[] = [];
+
+  const getAvailableHeight = () => {
+    const reserve = slices.length === 0 ? firstSliceHeaderHeight : 0;
+    return Math.max(lineHeightPx * 2, usableHeight - reserve);
+  };
+
+  const getBaseHeight = () =>
+    currentBlocks.length > 0 ? currentContentHeight + lastTrailingMargin : 0;
+
+  const pushBlock = (
+    block: NovelBlock,
+    blockContentHeight: number,
+    blockTrailingMargin: number,
+    chars: number,
+  ) => {
+    currentContentHeight = getBaseHeight() + blockContentHeight;
+    lastTrailingMargin = blockTrailingMargin;
+    currentBlocks.push(block);
+    currentChars += chars;
+  };
+
+  const flush = () => {
+    if (currentBlocks.length > 0 && currentMetaPost) {
+      slices.push({
+        sliceIndex: slices.length,
+        postPid: currentMetaPost.pid,
+        postPids: [...currentPostPids],
+        floorLabel: currentMetaPost.floorLabel,
+        authorName: currentMetaPost.authorName,
+        postDate: currentMetaPost.postDate,
+        chapterTitle: currentMetaPost.chapterTitle,
+        blocks: currentBlocks,
+        charCount: currentChars,
+      });
+    }
+    currentBlocks = [];
+    currentChars = 0;
+    currentContentHeight = 0;
+    lastTrailingMargin = 0;
+    currentMetaPost = null;
+    currentPostPids = [];
+  };
+
+  const ensureMetaPost = (post: NovelPost) => {
+    if (!currentMetaPost) {
+      currentMetaPost = post;
+      currentPostPids = [post.pid];
+    } else if (!currentPostPids.includes(post.pid)) {
+      currentPostPids.push(post.pid);
+    }
+  };
+
+  const sepVertMargin = Math.max(6, Math.round(paragraphSpacing * 0.5));
+  const sepContentHeight = 22;
+  const sepTotalHeight = sepVertMargin + sepContentHeight + sepVertMargin;
+  const imgReserveBase = Math.min(Math.max(150, Math.round(usableHeight * 0.45)), 260);
+  const qFontSize = Math.max(13, fontSize - 1);
+  const qLineHeightPx = Math.round(qFontSize * lineHeightMult);
+  const qWidth = Math.max(80, contentWidth - 27);
+  const qChromeH = 16;
+  const renderablePosts = posts.filter((p) => hasRenderableNovelBlock(p.blocks));
+
+  for (let postIdx = 0; postIdx < renderablePosts.length; postIdx += 1) {
+    const post = renderablePosts[postIdx];
+    const sepLabel = [post.floorLabel, post.authorName].filter(Boolean).join(' · ');
+
+    // Defer pushing the floor divider until the post's first actual content block is committed
+    // so neither an empty post nor an orphan-heading/image flush can ever leave a dangling divider.
+    let pendingDivider = postIdx > 0;
+
+    const getPendingDividerHeight = () => {
+      if (!pendingDivider) return 0;
+      if (currentBlocks.length > 0) return sepTotalHeight;
+      if (renderablePosts.length > 1 && sepLabel) {
+        return getAvailableHeight() >= sepTotalHeight + lineHeightPx * 2
+          ? sepContentHeight + sepVertMargin
+          : 0;
+      }
+      return 0;
+    };
+
+    const consumePendingDivider = () => {
+      if (!pendingDivider) return;
+      pendingDivider = false;
+      if (currentBlocks.length > 0) {
+        ensureMetaPost(post);
+        pushBlock(
+          { type: 'divider', label: sepLabel || undefined },
+          sepVertMargin + sepContentHeight,
+          sepVertMargin,
+          0,
+        );
+      } else if (renderablePosts.length > 1 && sepLabel) {
+        if (getAvailableHeight() >= sepTotalHeight + lineHeightPx * 2) {
+          ensureMetaPost(post);
+          pushBlock(
+            { type: 'divider', label: sepLabel },
+            sepContentHeight,
+            sepVertMargin,
+            0,
+          );
+        }
+      }
+    };
+
+    if (postIdx > 0 && currentBlocks.length > 0) {
+      const firstRealBlock = post.blocks.find((b) =>
+        b.type === 'paragraph' || b.type === 'quote' || b.type === 'heading' || b.type === 'spoiler'
+          ? b.text.length > 0
+          : b.type === 'image',
+      );
+      let firstBlockMinH = lineHeightPx;
+      if (firstRealBlock?.type === 'image') {
+        firstBlockMinH = 10 + imgReserveBase + 10;
+      } else if (firstRealBlock?.type === 'spoiler') {
+        firstBlockMinH = 42;
+      } else if (firstRealBlock?.type === 'heading') {
+        const hFontSize = fontSize + 4;
+        const hLineHeightPx = Math.round(hFontSize * 1.45);
+        const hLines = wrapTextToVisualLines(
+          firstRealBlock.text,
+          contentWidth,
+          hFontSize,
+          0,
+          headingWidthScale,
+        );
+        firstBlockMinH =
+          paragraphSpacing +
+          hLines.length * hLineHeightPx +
+          Math.round(paragraphSpacing * 0.75) +
+          lineHeightPx;
+      } else if (firstRealBlock?.type === 'quote') {
+        firstBlockMinH = qChromeH + qLineHeightPx;
+      }
+
+      const remaining = getAvailableHeight() - getBaseHeight();
+      const neededForPack =
+        sepTotalHeight + Math.max(firstBlockMinH, lineHeightPx * 3);
+      if (remaining < neededForPack) {
+        flush();
+      }
+    }
+
+    for (const block of post.blocks) {
+      if (block.type === 'paragraph') {
+        let remainingText = block.text;
+        let isContinued = Boolean(block.continued);
+
+        if (!remainingText) {
+          continue;
+        }
+
+        while (remainingText.length > 0) {
+          const avail = getAvailableHeight();
+          const divH = getPendingDividerHeight();
+          const base = getBaseHeight() + divH;
+          const indentPx = firstLineIndent && !isContinued ? indentWidthPx : 0;
+          const lines = wrapTextToVisualLines(
+            remainingText,
+            contentWidth,
+            fontSize,
+            indentPx,
+            bodyWidthScale,
+          );
+          const fullH = lines.length * lineHeightPx;
+
+          if (base + fullH <= avail) {
+            consumePendingDivider();
+            ensureMetaPost(post);
+            pushBlock(
+              isContinued
+                ? { type: 'paragraph', text: remainingText, continued: true }
+                : { type: 'paragraph', text: remainingText },
+              fullH,
+              paragraphSpacing,
+              remainingText.length,
+            );
+            remainingText = '';
+            break;
+          }
+
+          const fitLines = Math.floor((avail - base) / lineHeightPx);
+          if (currentBlocks.length > 0 && fitLines < 1) {
+            flush();
+            continue;
+          }
+
+          const takeCount =
+            lines.length > 1
+              ? Math.max(1, Math.min(lines.length - 1, fitLines))
+              : 1;
+          const cutLine = lines[takeCount - 1];
+          const headText = remainingText.slice(0, cutLine.end);
+          const tailStart = cutLine.hasNewline ? cutLine.end + 1 : cutLine.end;
+          const tailText = remainingText.slice(tailStart);
+
+          if (headText.length > 0) {
+            consumePendingDivider();
+            ensureMetaPost(post);
+            pushBlock(
+              isContinued
+                ? { type: 'paragraph', text: headText, continued: true }
+                : { type: 'paragraph', text: headText },
+              takeCount * lineHeightPx,
+              paragraphSpacing,
+              headText.length,
+            );
+          }
+
+          if (tailText.length === 0) {
+            break;
+          }
+          flush();
+          remainingText = tailText;
+          isContinued = true;
+        }
+        continue;
+      }
+
+      if (block.type === 'quote') {
+        let remainingText = block.text;
+        let isContinued = Boolean(block.continued);
+
+        if (!remainingText) {
+          continue;
+        }
+
+        while (remainingText.length > 0) {
+          const avail = getAvailableHeight();
+          const divH = getPendingDividerHeight();
+          const base = getBaseHeight() + divH;
+          const lines = wrapTextToVisualLines(
+            remainingText,
+            qWidth,
+            qFontSize,
+            0,
+            bodyWidthScale,
+          );
+          const fullH = qChromeH + lines.length * qLineHeightPx;
+
+          if (base + fullH <= avail) {
+            consumePendingDivider();
+            ensureMetaPost(post);
+            pushBlock(
+              isContinued
+                ? { type: 'quote', text: remainingText, continued: true }
+                : { type: 'quote', text: remainingText },
+              fullH,
+              paragraphSpacing,
+              remainingText.length,
+            );
+            remainingText = '';
+            break;
+          }
+
+          const fitLines = Math.floor((avail - base - qChromeH) / qLineHeightPx);
+          if (currentBlocks.length > 0 && fitLines < 1) {
+            flush();
+            continue;
+          }
+
+          const takeCount =
+            lines.length > 1
+              ? Math.max(1, Math.min(lines.length - 1, fitLines))
+              : 1;
+          const cutLine = lines[takeCount - 1];
+          const headText = remainingText.slice(0, cutLine.end);
+          const tailStart = cutLine.hasNewline ? cutLine.end + 1 : cutLine.end;
+          const tailText = remainingText.slice(tailStart);
+
+          if (headText.length > 0) {
+            consumePendingDivider();
+            ensureMetaPost(post);
+            pushBlock(
+              isContinued
+                ? { type: 'quote', text: headText, continued: true }
+                : { type: 'quote', text: headText },
+              qChromeH + takeCount * qLineHeightPx,
+              paragraphSpacing,
+              headText.length,
+            );
+          }
+
+          if (tailText.length === 0) {
+            break;
+          }
+          flush();
+          remainingText = tailText;
+          isContinued = true;
+        }
+        continue;
+      }
+
+      if (block.type === 'heading') {
+        if (!block.text) {
+          continue;
+        }
+        const hFontSize = fontSize + 4;
+        const hLineHeightPx = Math.round(hFontSize * 1.45);
+        const hLines = wrapTextToVisualLines(block.text, contentWidth, hFontSize, 0, headingWidthScale);
+        const hTopMargin = currentBlocks.length === 0 && !pendingDivider ? 0 : paragraphSpacing;
+        const hBottomMargin = Math.round(paragraphSpacing * 0.75);
+        const hContentH = hTopMargin + hLines.length * hLineHeightPx;
+        const avail = getAvailableHeight();
+        const divH = getPendingDividerHeight();
+        const base = getBaseHeight() + divH;
+
+        // Avoid stranding a heading alone at the bottom of a page without a body line
+        if (
+          currentBlocks.length > 0 &&
+          base + hContentH + hBottomMargin + lineHeightPx > avail
+        ) {
+          flush();
+        }
+        consumePendingDivider();
+        const effectiveTop = currentBlocks.length === 0 ? 0 : paragraphSpacing;
+        ensureMetaPost(post);
+        pushBlock(
+          block,
+          effectiveTop + hLines.length * hLineHeightPx,
+          hBottomMargin,
+          block.text.length,
+        );
+        continue;
+      }
+
+      if (block.type === 'spoiler') {
+        if (!block.text) {
+          continue;
+        }
+        const spoilerH = 42;
+        if (
+          currentBlocks.length > 0 &&
+          getBaseHeight() + getPendingDividerHeight() + spoilerH > getAvailableHeight()
+        ) {
+          flush();
+        }
+        consumePendingDivider();
+        ensureMetaPost(post);
+        pushBlock(block, spoilerH, paragraphSpacing, block.text.length);
+        continue;
+      }
+
+      if (block.type === 'image') {
+        // NovelInlineImage always renders with marginVertical: 10 (top 10 + bottom 10).
+        const imgH = 10 + imgReserveBase + 10;
+        if (
+          currentBlocks.length > 0 &&
+          getBaseHeight() + getPendingDividerHeight() + imgH > getAvailableHeight()
+        ) {
+          flush();
+        }
+        consumePendingDivider();
+        ensureMetaPost(post);
+        pushBlock(block, 10 + imgReserveBase, 10, 0);
+        continue;
+      }
+
+      if (block.type === 'divider') {
+        // Do not emit an unlabeled divider before the post's first real content block.
+        if (pendingDivider) {
+          continue;
+        }
+        const isLabeled = Boolean(block.label);
+        const topM = isLabeled ? sepVertMargin : paragraphSpacing;
+        const bodyH = isLabeled ? sepContentHeight : 1;
+        const botM = isLabeled ? sepVertMargin : paragraphSpacing;
+        if (
+          currentBlocks.length > 0 &&
+          getBaseHeight() + topM + bodyH + botM + lineHeightPx > getAvailableHeight()
+        ) {
+          flush();
+        }
+        ensureMetaPost(post);
+        pushBlock(block, topM + bodyH, botM, 0);
+      }
+    }
+  }
+
+  flush();
+  return slices;
+}
+
 export function paginateNovelBlocks(
   posts: NovelPost[],
-  config: { charsPerPage: number },
+  config: { charsPerPage?: number; layout?: NovelPaginationLayout },
 ): NovelPagedSlice[] {
+  if (config.layout) {
+    return paginateNovelBlocksByLayout(posts, config.layout);
+  }
   const maxChars = Math.max(120, Math.floor(config.charsPerPage || 600));
   const slices: NovelPagedSlice[] = [];
 
