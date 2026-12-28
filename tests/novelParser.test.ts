@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildCompactOrdinals,
+  buildFullOpTocEntries,
   computeOpPostOrdinal,
   decodeYjsEmail,
   extractChapterTitle,
@@ -1341,5 +1342,54 @@ describe('novelParser - layout-aware pagination (half-screen fix)', () => {
     assert.ok(picBIdx >= 0);
     const picBAnchor = getSliceAnchor(imgOnlySlices, picBIdx);
     assert.equal(resolveSliceIndexByAnchor(imgOnlySlices, picBAnchor), picBIdx);
+  });
+
+  it('builds deduplicated sorted full-thread OP directory entries across multiple pages', () => {
+    const mkPost = (pid: string, floorLabel: string, text: string, isOp = true): NovelPost => ({
+      pid,
+      floorLabel,
+      authorId: isOp ? '10' : '99',
+      authorName: isOp ? 'OP' : 'Guest',
+      postDate: '',
+      isOp,
+      blocks: [{ type: 'paragraph', text }],
+    });
+    const entries = buildFullOpTocEntries([
+      {
+        currentPage: 2,
+        posts: [
+          mkPost('p2', '2#', '第二章 重复'),
+          mkPost('p3', '3#', '第三章 启程'),
+          mkPost('p99', '99#', '路人回复', false),
+        ],
+      },
+      {
+        currentPage: 1,
+        posts: [
+          mkPost('p1', '1#', '第一章 初遇'),
+          mkPost('p2', '2#', '第二章 黎明'),
+        ],
+      },
+    ]);
+
+    assert.deepEqual(
+      entries.map((e) => ({
+        pid: e.pid,
+        page: e.page,
+        floorNumber: e.floorNumber,
+        floorLabel: e.floorLabel,
+        title: e.title,
+      })),
+      [
+        { pid: 'p1', page: 1, floorNumber: 1, floorLabel: '1#', title: '第一章 初遇' },
+        { pid: 'p2', page: 1, floorNumber: 2, floorLabel: '2#', title: '第二章 黎明' },
+        { pid: 'p3', page: 2, floorNumber: 3, floorLabel: '3#', title: '第三章 启程' },
+      ],
+    );
+    assert.equal(resolveTocQuickJumpEntry(entries, '第3章')?.entry.pid, 'p3');
+    assert.deepEqual(
+      filterAndOrderTocEntries(entries, '启程').map((x) => x.entry.pid),
+      ['p3'],
+    );
   });
 });

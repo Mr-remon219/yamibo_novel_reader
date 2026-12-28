@@ -1,6 +1,6 @@
 # 300轻小说
 
-> 当前版本：**`v1.1`** ｜ 仓库：[`Mr-remon219/yamibo_novel_reader`](https://github.com/Mr-remon219/yamibo_novel_reader)
+> 当前版本：**`v1.2`** ｜ 仓库：[`Mr-remon219/yamibo_novel_reader`](https://github.com/Mr-remon219/yamibo_novel_reader)
 
 这是一个面向[百合会论坛](https://bbs.yamibo.com/)的第三方 Android 阅读器，基于 **[duck123ducker/yamibo_manga_reader](https://github.com/duck123ducker/yamibo_manga_reader)**（300 阅读器 / 300 Reader）进行二次开发，专注于**轻小说/译文区长文阅读**体验，同时在侧边栏完整保留了原版漫画浏览与阅读功能。
 
@@ -34,7 +34,7 @@
 ## 本仓库与下载
 
 - 本仓库地址：[https://github.com/Mr-remon219/yamibo_novel_reader](https://github.com/Mr-remon219/yamibo_novel_reader)
-- 版本与发行说明：[Releases (`v1.1`)](https://github.com/Mr-remon219/yamibo_novel_reader/releases)
+- 版本与发行说明：[Releases (`v1.2`)](https://github.com/Mr-remon219/yamibo_novel_reader/releases)
 - 问题反馈：[Issues](https://github.com/Mr-remon219/yamibo_novel_reader/issues)
 
 ## 本地开发与测试

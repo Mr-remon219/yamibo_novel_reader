@@ -57,6 +57,7 @@ import {
 import { getLatestOpPostFromPosts } from '../utils/favoriteService';
 import {
   buildCompactOrdinals,
+  buildFullOpTocEntries,
   computeOpPostOrdinal,
   extractFloorSnippet,
   filterAndOrderTocEntries,
@@ -79,6 +80,32 @@ type TocTab = 'directory' | 'floors';
 
 const PAGED_PADDING_TOP = 14;
 const PAGED_PADDING_BOTTOM = 12;
+const AUTO_OP_SCAN_MAX_PAGES = 20;
+const OP_SCAN_CONCURRENCY = 3;
+const FULL_OP_CACHE_TTL_MS = 10 * 60 * 1000;
+const FULL_OP_CACHE_MAX_ITEMS = 20;
+
+interface CachedFullOpToc {
+  authorId: string;
+  authorMaxPage: number;
+  entries: NovelTocEntry[];
+  exactTotal: number;
+  ts: number;
+}
+
+const fullOpTocCache = new Map<string, CachedFullOpToc>();
+
+function setCachedFullOpToc(tid: string, record: CachedFullOpToc): void {
+  if (fullOpTocCache.has(tid)) {
+    fullOpTocCache.delete(tid);
+  }
+  fullOpTocCache.set(tid, record);
+  while (fullOpTocCache.size > FULL_OP_CACHE_MAX_ITEMS) {
+    const oldestKey = fullOpTocCache.keys().next().value;
+    if (!oldestKey) break;
+    fullOpTocCache.delete(oldestKey);
+  }
+}
 
 function formatClock(date: Date): string {
   const h = String(date.getHours()).padStart(2, '0');
@@ -133,9 +160,22 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const [chapterQuery, setChapterQuery] = useState<string>('');
   const [tocDescending, setTocDescending] = useState<boolean>(false);
 
+  const [fullOpTocEntries, setFullOpTocEntries] = useState<NovelTocEntry[]>([]);
+  const [fullOpScanLoading, setFullOpScanLoading] = useState<boolean>(false);
+  const [fullOpScanProgress, setFullOpScanProgress] = useState<{ done: number; total: number } | null>(null);
+  const [fullOpScanComplete, setFullOpScanComplete] = useState<boolean>(false);
+  const [fullOpScanTruncated, setFullOpScanTruncated] = useState<boolean>(false);
+  const [fullOpScanFailed, setFullOpScanFailed] = useState<boolean>(false);
+  const [opTocQuery, setOpTocQuery] = useState<string>('');
+  const [opTocDescending, setOpTocDescending] = useState<boolean>(false);
+
   const scrollViewRef = useRef<ScrollView>(null);
   const pagedTurnRef = useRef<NovelPagedTurnViewHandle>(null);
   const tocListRef = useRef<FlatList<IndexedTocEntry>>(null);
+  const fullOpListRef = useRef<FlatList<IndexedTocEntry>>(null);
+  const opPagesMapRef = useRef<Map<number, ParsedNovelThreadPage>>(new Map());
+  const opScanSeqRef = useRef<number>(0);
+  const hasAutoScrolledFullOpRef = useRef<boolean>(false);
   const scrollMetricsRef = useRef<{ offsetY: number; contentHeight: number; layoutHeight: number }>({
     offsetY: 0,
     contentHeight: 0,
@@ -385,6 +425,9 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   // Initial load on mount (and reset per-thread refs if tid changes)
   useEffect(() => {
     requestSeqRef.current += 1;
+    opScanSeqRef.current += 1;
+    opPagesMapRef.current = new Map();
+    hasAutoScrolledFullOpRef.current = false;
     setThreadTocEntries([]);
     setTocLoading(false);
     setOpMeta(null);
@@ -394,6 +437,14 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     setShowAllFloors(false);
     setChapterQuery('');
     setTocDescending(false);
+    setFullOpTocEntries([]);
+    setFullOpScanLoading(false);
+    setFullOpScanProgress(null);
+    setFullOpScanComplete(false);
+    setFullOpScanTruncated(false);
+    setFullOpScanFailed(false);
+    setOpTocQuery('');
+    setOpTocDescending(false);
     tocFetchedPage1Ref.current = false;
     opMetaFetchedRef.current = false;
     lastActiveScrollPidRef.current = null;
@@ -1065,7 +1116,9 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     }
     setTocTab(hasExplicitToc ? 'directory' : 'floors');
     setChapterQuery('');
+    setOpTocQuery('');
     setOpOrdinalInput('');
+    hasAutoScrolledFullOpRef.current = false;
     setActivePanel('toc');
 
     const applyPage1OpMeta = (p1: ParsedNovelThreadPage) => {
@@ -1269,6 +1322,24 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         }
       }
 
+      // Case 1.5: Full-OP directory entry on another page — stay in authorOnly mode directly
+      if (entry.source === 'op-floor' && entry.page && resolvedAuthorId) {
+        const targetPage = entry.page;
+        pendingJumpPidRef.current = entry.pid || null;
+        pendingJumpToLastSliceRef.current = false;
+        pendingScrollRatioRef.current = 0;
+        scrollMetricsRef.current.offsetY = 0;
+        pagedAnchorRef.current = null;
+        if (!authorOnlyRef.current) {
+          authorOnlyRef.current = true;
+          setAuthorOnly(true);
+          Toast.show('已切换「只看作者」并跳转至目标楼层', { position: 0 });
+        }
+        scrollViewRef.current?.scrollTo({ y: 0, animated: false });
+        loadThreadPage(targetPage, true, resolvedAuthorId, { resetPosition: true });
+        return;
+      }
+
       // Case 2: Text-only TOC entry with a floor number on current page
       if (entry.source === 'text' && entry.floorNumber && parsedPage) {
         const targetLabel = `${entry.floorNumber}#`;
@@ -1345,8 +1416,188 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       // Case 5: Plain-text entry without resolvable floor/page target
       Toast.show('该目录项缺少可跳转楼层或页码，请手动翻页查找', { position: 0 });
     },
-    [parsedPage, handleJumpToPost, tid, resolvedAuthorId, applyLoadedPage, goToForumPage],
+    [parsedPage, handleJumpToPost, tid, resolvedAuthorId, applyLoadedPage, goToForumPage, loadThreadPage],
   );
+
+  const scanFullOpDirectory = useCallback(
+    async (opts?: { force?: boolean; expandAll?: boolean }) => {
+      const reqTid = tid;
+      const opUid = resolvedAuthorId || parsedPage?.authorId;
+      if (!opUid) {
+        return;
+      }
+
+      if (!opts?.force && !opts?.expandAll) {
+        const cached = fullOpTocCache.get(reqTid);
+        if (
+          cached &&
+          cached.authorId === opUid &&
+          Date.now() - cached.ts < FULL_OP_CACHE_TTL_MS &&
+          cached.entries.length > 0
+        ) {
+          setFullOpTocEntries(cached.entries);
+          setFullOpScanComplete(true);
+          setFullOpScanTruncated(false);
+          setFullOpScanFailed(false);
+          setFullOpScanProgress({ done: cached.authorMaxPage, total: cached.authorMaxPage });
+          setOpMeta((prev) => ({
+            postsPerPage: prev?.postsPerPage || 20,
+            authorMaxPage: cached.authorMaxPage,
+            exactTotalPosts: cached.exactTotal,
+          }));
+          return;
+        }
+      }
+
+      const seq = ++opScanSeqRef.current;
+      setFullOpScanLoading(true);
+      setFullOpScanFailed(false);
+
+      const pagesMap = opts?.force ? new Map<number, ParsedNovelThreadPage>() : new Map(opPagesMapRef.current);
+      if (
+        !opts?.force &&
+        authorOnlyRef.current &&
+        parsedPage &&
+        parsedPage.posts.length > 0 &&
+        parsedPage.posts.every((p) => p.isOp !== false)
+      ) {
+        pagesMap.set(parsedPage.currentPage, parsedPage);
+      }
+
+      try {
+        let page1 = pagesMap.get(1);
+        if (!page1) {
+          page1 = await getNovelThreadPage(reqTid, 1, true, opUid, Boolean(opts?.force));
+          if (activeTidRef.current !== reqTid || opScanSeqRef.current !== seq) return;
+          if (page1.posts.length === 0 || !page1.posts.every((p) => p.isOp !== false)) {
+            setFullOpScanFailed(true);
+            return;
+          }
+          pagesMap.set(1, page1);
+        }
+
+        const totalPages = Math.max(1, page1.maxPage || 1);
+        const ppp = Math.max(1, page1.posts.length);
+        const targetMaxPage = opts?.expandAll
+          ? totalPages
+          : Math.min(totalPages, AUTO_OP_SCAN_MAX_PAGES);
+
+        opPagesMapRef.current = new Map(pagesMap);
+        const initialEntries = buildFullOpTocEntries(Array.from(pagesMap.values()));
+        setFullOpTocEntries(initialEntries);
+        setFullOpScanProgress({
+          done: Array.from(pagesMap.keys()).filter((p) => p <= totalPages).length,
+          total: totalPages,
+        });
+
+        const missing: number[] = [];
+        for (let p = 1; p <= targetMaxPage; p += 1) {
+          if (!pagesMap.has(p)) {
+            missing.push(p);
+          }
+        }
+
+        let failedCount = 0;
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < missing.length) {
+            const pageNum = missing[cursor];
+            cursor += 1;
+            try {
+              const res = await getNovelThreadPage(reqTid, pageNum, true, opUid, Boolean(opts?.force));
+              if (activeTidRef.current !== reqTid || opScanSeqRef.current !== seq) return;
+              if (res.posts.length > 0 && res.posts.every((p) => p.isOp !== false)) {
+                pagesMap.set(pageNum, res);
+                opPagesMapRef.current = new Map(pagesMap);
+                const merged = buildFullOpTocEntries(Array.from(pagesMap.values()));
+                setFullOpTocEntries(merged);
+                setFullOpScanProgress({
+                  done: Array.from(pagesMap.keys()).filter((p) => p <= totalPages).length,
+                  total: totalPages,
+                });
+              }
+            } catch {
+              failedCount += 1;
+            }
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: Math.min(OP_SCAN_CONCURRENCY, Math.max(1, missing.length)) }, () =>
+            worker(),
+          ),
+        );
+        if (activeTidRef.current !== reqTid || opScanSeqRef.current !== seq) return;
+
+        const finalEntries = buildFullOpTocEntries(Array.from(pagesMap.values()));
+        setFullOpTocEntries(finalEntries);
+        const doneCount = Array.from(pagesMap.keys()).filter((p) => p <= totalPages).length;
+        setFullOpScanProgress({ done: doneCount, total: totalPages });
+
+        const allDone = doneCount >= totalPages && failedCount === 0;
+        const truncated = targetMaxPage < totalPages;
+        setFullOpScanComplete(allDone);
+        setFullOpScanTruncated(truncated);
+        setFullOpScanFailed(failedCount > 0 && !allDone);
+
+        if (allDone && finalEntries.length > 0) {
+          setOpMeta({
+            postsPerPage: ppp,
+            authorMaxPage: totalPages,
+            exactTotalPosts: finalEntries.length,
+          });
+          setCachedFullOpToc(reqTid, {
+            authorId: opUid,
+            authorMaxPage: totalPages,
+            entries: finalEntries,
+            exactTotal: finalEntries.length,
+            ts: Date.now(),
+          });
+        } else {
+          setOpMeta((prev) => ({
+            postsPerPage: prev?.postsPerPage || ppp,
+            authorMaxPage: Math.max(prev?.authorMaxPage || 1, totalPages),
+            exactTotalPosts: prev?.exactTotalPosts,
+          }));
+        }
+      } catch {
+        if (activeTidRef.current === reqTid && opScanSeqRef.current === seq) {
+          setFullOpScanFailed(true);
+        }
+      } finally {
+        if (activeTidRef.current === reqTid && opScanSeqRef.current === seq) {
+          setFullOpScanLoading(false);
+        }
+      }
+    },
+    [tid, resolvedAuthorId, parsedPage],
+  );
+
+  // Auto-scan full-thread OP directory when opening the floors tab (e.g. no-TOC threads)
+  useEffect(() => {
+    if (
+      activePanel === 'toc' &&
+      tocTab === 'floors' &&
+      !showAllFloors &&
+      resolvedAuthorId &&
+      !fullOpScanComplete &&
+      !fullOpScanLoading &&
+      !fullOpScanFailed &&
+      !fullOpScanTruncated
+    ) {
+      scanFullOpDirectory();
+    }
+  }, [
+    activePanel,
+    tocTab,
+    showAllFloors,
+    resolvedAuthorId,
+    fullOpScanComplete,
+    fullOpScanLoading,
+    fullOpScanFailed,
+    fullOpScanTruncated,
+    scanFullOpDirectory,
+  ]);
 
   const ensureOpMeta = useCallback(async (): Promise<OpPostPaginationMeta | null> => {
     const reqTid = tid;
@@ -1705,6 +1956,106 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     }
     return null;
   }, [opMeta, authorOnly, parsedPage]);
+
+  const rawFullOpOrCurrentEntries: NovelTocEntry[] = useMemo(
+    () => (fullOpTocEntries.length > 0 ? fullOpTocEntries : rawOpFloorEntries),
+    [fullOpTocEntries, rawOpFloorEntries],
+  );
+
+  const rawFullOpTitles = useMemo(
+    () => rawFullOpOrCurrentEntries.map((e) => e.title),
+    [rawFullOpOrCurrentEntries],
+  );
+
+  const displayFullOpEntries: NovelTocEntry[] = useMemo(
+    () => convertNovelTocEntries(rawFullOpOrCurrentEntries, scriptConversion),
+    [rawFullOpOrCurrentEntries, scriptConversion],
+  );
+
+  const displayedFullOpEntries = useMemo(
+    () => filterAndOrderTocEntries(displayFullOpEntries, opTocQuery, opTocDescending, rawFullOpTitles),
+    [displayFullOpEntries, opTocQuery, opTocDescending, rawFullOpTitles],
+  );
+
+  const currentActiveOpPid =
+    (readerConfig.readMode === 'paged' ? activeSlice?.postPid : tocScrollActivePid) || null;
+
+  const handleSubmitFullOpJump = useCallback(() => {
+    const trimmed = opTocQuery.trim();
+    if (!trimmed) {
+      Toast.show(`请输入序号 (1 ~ ${displayFullOpEntries.length}) 或标题关键词`, { position: 0 });
+      return;
+    }
+    const numOnly = parseOpPostOrdinalQuery(trimmed);
+    if (
+      numOnly !== null &&
+      !fullOpScanComplete &&
+      numOnly > displayFullOpEntries.length
+    ) {
+      handleJumpToOpOrdinal(numOnly);
+      return;
+    }
+    const target = resolveTocQuickJumpEntry(displayFullOpEntries, trimmed, rawFullOpTitles);
+    if (!target) {
+      if (numOnly !== null) {
+        handleJumpToOpOrdinal(numOnly);
+        return;
+      }
+      Toast.show(`未找到匹配「${trimmed}」的楼层`, { position: 0 });
+      return;
+    }
+    handleSelectTocEntry(target.entry);
+  }, [
+    opTocQuery,
+    displayFullOpEntries,
+    rawFullOpTitles,
+    fullOpScanComplete,
+    handleJumpToOpOrdinal,
+    handleSelectTocEntry,
+  ]);
+
+  const handleLocateCurrentInFullOp = useCallback(() => {
+    const idx = displayedFullOpEntries.findIndex(
+      (item) => currentActiveOpPid && item.entry.pid === currentActiveOpPid,
+    );
+    if (idx < 0) {
+      Toast.show(
+        fullOpScanLoading ? '正在汇总全楼目录，请稍候...' : '未在当前筛选结果中找到正在阅读的楼层',
+        { position: 0 },
+      );
+      return;
+    }
+    try {
+      fullOpListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.35 });
+    } catch {
+      fullOpListRef.current?.scrollToOffset({ offset: Math.max(0, idx * 54), animated: true });
+    }
+  }, [displayedFullOpEntries, currentActiveOpPid, fullOpScanLoading]);
+
+  // Auto-scroll full-OP list once when opening modal so the currently read post is immediately visible
+  useEffect(() => {
+    if (
+      activePanel !== 'toc' ||
+      tocTab !== 'floors' ||
+      showAllFloors ||
+      hasAutoScrolledFullOpRef.current ||
+      opTocQuery.trim().length > 0 ||
+      !currentActiveOpPid
+    ) {
+      return;
+    }
+    const idx = displayedFullOpEntries.findIndex((item) => item.entry.pid === currentActiveOpPid);
+    if (idx < 0) return;
+    hasAutoScrolledFullOpRef.current = true;
+    const timer = setTimeout(() => {
+      try {
+        fullOpListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.35 });
+      } catch {
+        fullOpListRef.current?.scrollToOffset({ offset: Math.max(0, idx * 54), animated: false });
+      }
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [activePanel, tocTab, showAllFloors, opTocQuery, currentActiveOpPid, displayedFullOpEntries]);
 
   const currentOpOrdinal = useMemo(() => {
     if (!authorOnly || !effectiveOpMeta || !parsedPage || parsedPage.posts.length === 0) {
@@ -2434,6 +2785,10 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
               <MyText style={[styles.sheetTitle, { color: colors.text }]}>
                 {tocTab === 'directory' && displayTocEntries.length > 0
                   ? `章节目录 (${displayTocEntries.length})`
+                  : fullOpScanComplete && displayFullOpEntries.length > 0
+                  ? `全楼目录 (${displayFullOpEntries.length})`
+                  : fullOpTocEntries.length > 0
+                  ? `全楼目录 (已载 ${fullOpTocEntries.length})`
                   : '楼主发帖直达'}
               </MyText>
               <View style={styles.tocHeaderRight}>
@@ -2481,7 +2836,13 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                     color: tocTab === 'floors' ? colors.primaryText : colors.textSecondary,
                   }}
                 >
-                  贴主楼层 ({maxPage > 1 ? `本页 ${opFloorEntries.length}` : opFloorEntries.length})
+                  {fullOpScanComplete && fullOpTocEntries.length > 0
+                    ? `全楼目录 (${fullOpTocEntries.length})`
+                    : fullOpScanLoading && fullOpTocEntries.length > 0
+                    ? `全楼目录 (${fullOpTocEntries.length}…)`
+                    : fullOpTocEntries.length > 0
+                    ? `全楼目录 (已载 ${fullOpTocEntries.length})`
+                    : `贴主楼层 (${maxPage > 1 ? `本页 ${opFloorEntries.length}` : opFloorEntries.length})`}
                 </MyText>
               </TouchableOpacity>
             </View>
@@ -2609,7 +2970,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
                     ref={tocListRef}
                     data={displayedTocEntries}
                     keyExtractor={(item) => item.entry.id}
-                    style={{ maxHeight: 310 }}
+                    style={{ height: 310 }}
                     keyboardShouldPersistTaps="handled"
                     initialNumToRender={20}
                     maxToRenderPerBatch={30}
@@ -2724,55 +3085,365 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
               )
             ) : (
               <>
-                {renderOpPostJumpControls()}
-                {!authorOnly && allFloorEntries.length > opFloorEntries.length ? (
-                  <View style={styles.floorFilterRow}>
-                    <MyText style={{ fontSize: 11, color: colors.textSecondary }}>
-                      {showAllFloors ? '当前显示本页全部楼层' : '仅显示贴主楼层'}
-                    </MyText>
-                    <TouchableOpacity onPress={() => setShowAllFloors((prev) => !prev)}>
-                      <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
-                        {showAllFloors ? '仅看贴主' : `显示全部 (${allFloorEntries.length})`}
-                      </MyText>
-                    </TouchableOpacity>
-                  </View>
-                ) : null}
-                <ScrollView style={{ maxHeight: 280 }}>
-                  {(showAllFloors && !authorOnly ? allFloorEntries : opFloorEntries).length > 0 ? (
-                    (showAllFloors && !authorOnly ? allFloorEntries : opFloorEntries).map((entry, idx) => {
-                      const showOrdinal = Boolean(
-                        !(showAllFloors && !authorOnly) && authorOnly && effectiveOpMeta,
-                      );
-                      const ordinal = showOrdinal
-                        ? computeOpPostOrdinal(currentPage, idx, effectiveOpMeta!.postsPerPage)
-                        : undefined;
-                      const headerLabel = ordinal
-                        ? `第 ${ordinal} 次 · ${entry.floorLabel || '楼层'}`
-                        : `${entry.floorLabel || '楼层'} · P.${entry.page || currentPage}`;
-                      return (
-                        <TouchableOpacity
-                          key={entry.id}
-                          onPress={() => handleSelectTocEntry(entry)}
-                          style={[styles.tocItem, { borderBottomColor: colors.divider }]}
-                        >
-                          <MyText style={{ fontSize: 12, fontWeight: '700', color: colors.primary }}>
-                            {headerLabel}
-                          </MyText>
-                          <MyText
-                            numberOfLines={2}
-                            style={{ fontSize: 13, color: colors.text, marginTop: 2 }}
+                {!showAllFloors && displayFullOpEntries.length > 0 ? (
+                  <>
+                    {/* Search + ordinal quick-jump bar for full-thread OP directory */}
+                    <View style={styles.pageJumpRow}>
+                      <View
+                        style={[
+                          styles.chapterSearchBox,
+                          {
+                            borderColor: colors.border,
+                            backgroundColor: colors.surface,
+                          },
+                        ]}
+                      >
+                        <TextInput
+                          allowFontScaling={false}
+                          value={opTocQuery}
+                          onChangeText={setOpTocQuery}
+                          onSubmitEditing={handleSubmitFullOpJump}
+                          placeholder={
+                            fullOpScanComplete
+                              ? `序号 (1-${displayFullOpEntries.length}) 或搜索标题...`
+                              : '输入序号或搜索已加载标题...'
+                          }
+                          placeholderTextColor={colors.textSecondary}
+                          returnKeyType="go"
+                          style={[styles.chapterSearchInput, { color: colors.text }]}
+                        />
+                        {opTocQuery.length > 0 ? (
+                          <TouchableOpacity
+                            onPress={() => setOpTocQuery('')}
+                            style={styles.chapterClearBtn}
                           >
-                            {entry.title}
+                            <MyText style={{ fontSize: 14, color: colors.textSecondary }}>×</MyText>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                      <TouchableOpacity
+                        onPress={handleSubmitFullOpJump}
+                        style={[styles.pageJumpBtn, { backgroundColor: colors.primary }]}
+                      >
+                        <MyText style={{ color: colors.primaryText, fontSize: 12, fontWeight: '700' }}>
+                          直达
+                        </MyText>
+                      </TouchableOpacity>
+                    </View>
+
+                    {/* Quick actions */}
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={styles.tocActionRow}
+                    >
+                      <TouchableOpacity
+                        onPress={() => setOpTocDescending((prev) => !prev)}
+                        style={[
+                          styles.tocActionChip,
+                          {
+                            backgroundColor: opTocDescending ? colors.accentSoft : colors.surface,
+                            borderColor: opTocDescending ? colors.primary : colors.border,
+                          },
+                        ]}
+                      >
+                        <MyText
+                          style={{
+                            fontSize: 11,
+                            fontWeight: '600',
+                            color: opTocDescending ? colors.primary : colors.text,
+                          }}
+                        >
+                          {opTocDescending ? '倒序 ↓' : '正序 ↑'}
+                        </MyText>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        onPress={() => handleSelectTocEntry(displayFullOpEntries[0])}
+                        style={[
+                          styles.tocActionChip,
+                          { backgroundColor: colors.surface, borderColor: colors.border },
+                        ]}
+                      >
+                        <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                          首篇
+                        </MyText>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        onPress={() => {
+                          if (fullOpScanComplete) {
+                            handleSelectTocEntry(displayFullOpEntries[displayFullOpEntries.length - 1]);
+                          } else {
+                            handleJumpToLatestOpPost();
+                          }
+                        }}
+                        style={[
+                          styles.tocActionChip,
+                          { backgroundColor: colors.surface, borderColor: colors.border },
+                        ]}
+                      >
+                        <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                          最新篇
+                        </MyText>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        onPress={handleLocateCurrentInFullOp}
+                        style={[
+                          styles.tocActionChip,
+                          { backgroundColor: colors.surface, borderColor: colors.border },
+                        ]}
+                      >
+                        <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                          定位当前
+                        </MyText>
+                      </TouchableOpacity>
+                      {fullOpScanTruncated && !fullOpScanLoading ? (
+                        <TouchableOpacity
+                          onPress={() => scanFullOpDirectory({ expandAll: true })}
+                          style={[
+                            styles.tocActionChip,
+                            { backgroundColor: colors.accentSoft, borderColor: colors.primary },
+                          ]}
+                        >
+                          <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                            继续扫描全部
                           </MyText>
                         </TouchableOpacity>
-                      );
-                    })
-                  ) : (
-                    <MyText style={{ color: colors.textSecondary, paddingVertical: 16, textAlign: 'center' }}>
-                      当前页暂无贴主楼层
-                    </MyText>
-                  )}
-                </ScrollView>
+                      ) : fullOpScanFailed && !fullOpScanLoading ? (
+                        <TouchableOpacity
+                          onPress={() => scanFullOpDirectory({ expandAll: fullOpScanTruncated })}
+                          style={[
+                            styles.tocActionChip,
+                            { backgroundColor: colors.accentSoft, borderColor: colors.primary },
+                          ]}
+                        >
+                          <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                            重试扫描
+                          </MyText>
+                        </TouchableOpacity>
+                      ) : fullOpScanComplete && !fullOpScanLoading ? (
+                        <TouchableOpacity
+                          onPress={() => scanFullOpDirectory({ force: true })}
+                          style={[
+                            styles.tocActionChip,
+                            { backgroundColor: colors.surface, borderColor: colors.border },
+                          ]}
+                        >
+                          <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                            刷新目录
+                          </MyText>
+                        </TouchableOpacity>
+                      ) : null}
+                    </ScrollView>
+
+                    {/* Scan progress / exact summary status */}
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        marginBottom: 6,
+                        gap: 6,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                        {fullOpScanLoading ? (
+                          <ActivityIndicator size="small" color={colors.primary} />
+                        ) : null}
+                        <MyText style={{ fontSize: 11, color: colors.textSecondary, flexShrink: 1 }}>
+                          {fullOpScanLoading && fullOpScanProgress
+                            ? `正在汇总全楼目录：${fullOpScanProgress.done}/${fullOpScanProgress.total} 页（已载 ${fullOpTocEntries.length} 篇）...`
+                            : fullOpScanComplete && fullOpScanProgress
+                            ? `已汇总全楼 ${displayFullOpEntries.length} 篇（共 ${fullOpScanProgress.total} 页）`
+                            : fullOpScanTruncated && fullOpScanProgress
+                            ? `已汇总前 ${fullOpScanProgress.done}/${fullOpScanProgress.total} 页（共 ${fullOpTocEntries.length} 篇）`
+                            : fullOpScanFailed
+                            ? `部分页面加载失败（已载 ${displayFullOpEntries.length} 篇），可点重试`
+                            : opTocQuery.trim().length > 0
+                            ? `匹配 ${displayedFullOpEntries.length} / ${displayFullOpEntries.length} 篇`
+                            : `当前显示 ${displayFullOpEntries.length} 篇`}
+                        </MyText>
+                      </View>
+                      {!authorOnly && allFloorEntries.length > opFloorEntries.length ? (
+                        <TouchableOpacity onPress={() => setShowAllFloors(true)}>
+                          <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                            看本页全部 ({allFloorEntries.length})
+                          </MyText>
+                        </TouchableOpacity>
+                      ) : null}
+                    </View>
+
+                    {opTocQuery.trim().length > 0 && (fullOpScanComplete || fullOpScanLoading) ? (
+                      <MyText style={{ fontSize: 11, color: colors.textSecondary, marginBottom: 4 }}>
+                        匹配 {displayedFullOpEntries.length} / {displayFullOpEntries.length} 篇
+                      </MyText>
+                    ) : null}
+
+                    <FlatList
+                      ref={fullOpListRef}
+                      data={displayedFullOpEntries}
+                      keyExtractor={(item) => item.entry.id}
+                      style={{ height: 310 }}
+                      keyboardShouldPersistTaps="handled"
+                      initialNumToRender={20}
+                      maxToRenderPerBatch={30}
+                      windowSize={9}
+                      onScrollToIndexFailed={(info) => {
+                        fullOpListRef.current?.scrollToOffset({
+                          offset: Math.max(0, info.averageItemLength * info.index),
+                          animated: false,
+                        });
+                        setTimeout(() => {
+                          try {
+                            fullOpListRef.current?.scrollToIndex({
+                              index: info.index,
+                              animated: true,
+                              viewPosition: 0.35,
+                            });
+                          } catch {
+                            // Fallback offset already scrolled near target
+                          }
+                        }, 80);
+                      }}
+                      ListEmptyComponent={
+                        <MyText
+                          style={{
+                            fontSize: 12,
+                            color: colors.textSecondary,
+                            textAlign: 'center',
+                            paddingVertical: 20,
+                          }}
+                        >
+                          没有找到匹配的楼层
+                        </MyText>
+                      }
+                      renderItem={({ item: { entry, chapterNumber } }) => {
+                        const isCurrent = Boolean(
+                          currentActiveOpPid && entry.pid === currentActiveOpPid,
+                        );
+                        const metaHint = [
+                          entry.page ? `P.${entry.page}` : '',
+                          entry.floorLabel || '',
+                          isCurrent ? '当前' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ');
+                        return (
+                          <TouchableOpacity
+                            onPress={() => handleSelectTocEntry(entry)}
+                            style={[
+                              styles.tocItem,
+                              {
+                                borderBottomColor: colors.divider,
+                                backgroundColor: isCurrent ? colors.accentSoft : 'transparent',
+                                paddingHorizontal: isCurrent ? 8 : 2,
+                                borderRadius: 6,
+                              },
+                            ]}
+                          >
+                            <View style={styles.tocItemHeader}>
+                              <MyText
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: '700',
+                                  color: isCurrent ? colors.primary : colors.textSecondary,
+                                  minWidth: 38,
+                                  marginRight: 6,
+                                }}
+                              >
+                                #{chapterNumber}
+                              </MyText>
+                              <MyText
+                                numberOfLines={2}
+                                style={{
+                                  flex: 1,
+                                  fontSize: 13,
+                                  fontWeight: isCurrent ? '700' : '500',
+                                  color: isCurrent ? colors.primary : colors.text,
+                                }}
+                              >
+                                {entry.title}
+                              </MyText>
+                              {metaHint ? (
+                                <MyText
+                                  style={{
+                                    fontSize: 11,
+                                    color: isCurrent ? colors.primary : colors.textSecondary,
+                                    marginLeft: 8,
+                                  }}
+                                >
+                                  {metaHint}
+                                </MyText>
+                              ) : null}
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      }}
+                    />
+                  </>
+                ) : (
+                  <>
+                    {renderOpPostJumpControls()}
+                    {!authorOnly && allFloorEntries.length > opFloorEntries.length ? (
+                      <View style={styles.floorFilterRow}>
+                        <MyText style={{ fontSize: 11, color: colors.textSecondary }}>
+                          {showAllFloors ? '当前显示本页全部楼层' : '仅显示贴主楼层'}
+                        </MyText>
+                        <TouchableOpacity onPress={() => setShowAllFloors((prev) => !prev)}>
+                          <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                            {showAllFloors ? '返回全楼目录' : `显示全部 (${allFloorEntries.length})`}
+                          </MyText>
+                        </TouchableOpacity>
+                      </View>
+                    ) : null}
+                    <ScrollView style={{ height: 280 }}>
+                      {(showAllFloors && !authorOnly ? allFloorEntries : opFloorEntries).length > 0 ? (
+                        (showAllFloors && !authorOnly ? allFloorEntries : opFloorEntries).map((entry, idx) => {
+                          const isCurrent = Boolean(
+                            currentActiveOpPid && entry.pid === currentActiveOpPid,
+                          );
+                          const showOrdinal = Boolean(
+                            !(showAllFloors && !authorOnly) && authorOnly && effectiveOpMeta,
+                          );
+                          const ordinal = showOrdinal
+                            ? computeOpPostOrdinal(currentPage, idx, effectiveOpMeta!.postsPerPage)
+                            : undefined;
+                          const headerLabel = ordinal
+                            ? `第 ${ordinal} 次 · ${entry.floorLabel || '楼层'}${isCurrent ? ' · 当前' : ''}`
+                            : `${entry.floorLabel || '楼层'} · P.${entry.page || currentPage}${isCurrent ? ' · 当前' : ''}`;
+                          return (
+                            <TouchableOpacity
+                              key={entry.id}
+                              onPress={() => handleSelectTocEntry(entry)}
+                              style={[
+                                styles.tocItem,
+                                {
+                                  borderBottomColor: colors.divider,
+                                  backgroundColor: isCurrent ? colors.accentSoft : 'transparent',
+                                  paddingHorizontal: isCurrent ? 8 : 2,
+                                  borderRadius: 6,
+                                },
+                              ]}
+                            >
+                              <MyText style={{ fontSize: 12, fontWeight: '700', color: colors.primary }}>
+                                {headerLabel}
+                              </MyText>
+                              <MyText
+                                numberOfLines={2}
+                                style={{ fontSize: 13, color: colors.text, marginTop: 2 }}
+                              >
+                                {entry.title}
+                              </MyText>
+                            </TouchableOpacity>
+                          );
+                        })
+                      ) : (
+                        <MyText style={{ color: colors.textSecondary, paddingVertical: 16, textAlign: 'center' }}>
+                          当前页暂无贴主楼层
+                        </MyText>
+                      )}
+                    </ScrollView>
+                  </>
+                )}
               </>
             )}
           </Pressable>

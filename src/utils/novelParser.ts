@@ -2110,3 +2110,35 @@ export function buildCompactOrdinals(
   }
   return Array.from(set).sort((a, b) => a - b);
 }
+
+export function buildFullOpTocEntries(
+  pages: Array<{ currentPage: number; posts: NovelPost[] }>,
+): NovelTocEntry[] {
+  const sortedPages = [...pages].sort((a, b) => a.currentPage - b.currentPage);
+  const seenPids = new Set<string>();
+  const entries: NovelTocEntry[] = [];
+
+  for (const page of sortedPages) {
+    const pageNum = Math.max(1, Math.floor(page.currentPage || 1));
+    for (let idx = 0; idx < page.posts.length; idx += 1) {
+      const post = page.posts[idx];
+      if (!post || post.isOp === false) continue;
+      if (post.pid) {
+        if (seenPids.has(post.pid)) continue;
+        seenPids.add(post.pid);
+      }
+      const ordinal = entries.length + 1;
+      entries.push({
+        id: `fullop-${post.pid || `${pageNum}-${idx}`}`,
+        title: extractFloorSnippet(post),
+        pid: post.pid,
+        page: pageNum,
+        floorLabel: post.floorLabel || `${ordinal}#`,
+        floorNumber: ordinal,
+        source: 'op-floor',
+      });
+    }
+  }
+
+  return entries;
+}
