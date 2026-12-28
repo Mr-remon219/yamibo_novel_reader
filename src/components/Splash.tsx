@@ -1,23 +1,30 @@
-import React from "react";
-import {View, StyleSheet} from "react-native";
-import {Image} from "expo-image";
-import {px2dp} from "../utils";
+import React from 'react';
+import { StyleSheet, View } from 'react-native';
+import { Image } from 'expo-image';
 
 const Splash: React.FC = () => {
   return (
     <View style={styles.container}>
-      <Image style={{height: px2dp(256 * 750 / 144), width: px2dp(750)}} source={require('../../assets/splash.png')}/>
+      <Image
+        style={styles.image}
+        contentFit="cover"
+        source={require('../../assets/splash.png')}
+      />
     </View>
-  )
-}
+  );
+};
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: 'white'
-  }
-})
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#f8eae9',
+  },
+  image: {
+    width: '100%',
+    height: '100%',
+  },
+});
 
-export default Splash
+export default Splash;

@@ -20,11 +20,13 @@ const App: React.FC = () => {
   const theme = getThemeById(config.themeId);
 
   useEffect(() => {
-    checkUpdate().then((res) => {
-      if (res.hasUpdate) {
-        appStore.showUpdateModal(res.data, `${res.data.version}更新`);
-      }
-    });
+    checkUpdate()
+      .then((res) => {
+        if (res.hasUpdate) {
+          appStore.showUpdateModal(res.data, `${res.data.version}更新`);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   return (
