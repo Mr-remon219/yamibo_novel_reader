@@ -1,38 +1,129 @@
-import React from "react";
-import {createStackNavigator} from "@react-navigation/stack";
-import MangaDetailScreen from "../screens/MangaDetailScreen";
-import MangaReaderScreen from "../screens/MangaReaderScreen";
-import HomeScreen from "../screens/HomeScreen";
-import MangaNativeWebviewScreen from "../screens/MangaNativeWebviewScreen";
-import MangaDetailLoadingScreen from "../screens/MangaDetailLoadingScreen";
-import MenuScreen from "../screens/MenuScreen";
-import CommentScreen from "../screens/CommentScreen";
-import {px2dp} from "../utils";
-import ThreadNativeWebviewScreen from "../screens/ThreadNativeWebviewScreen";
+import React from 'react';
+import {createStackNavigator} from '@react-navigation/stack';
+import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
+import {useSnapshot} from 'valtio/react';
+import MangaDetailScreen from '../screens/MangaDetailScreen';
+import MangaReaderScreen from '../screens/MangaReaderScreen';
+import HomeScreen from '../screens/HomeScreen';
+import MangaNativeWebviewScreen from '../screens/MangaNativeWebviewScreen';
+import MangaDetailLoadingScreen from '../screens/MangaDetailLoadingScreen';
+import MenuScreen from '../screens/MenuScreen';
+import CommentScreen from '../screens/CommentScreen';
+import ThreadNativeWebviewScreen from '../screens/ThreadNativeWebviewScreen';
+import NovelHomeScreen from '../screens/NovelHomeScreen';
+import NovelReaderScreen from '../screens/NovelReaderScreen';
+import FavoritesScreen from '../screens/FavoritesScreen';
+import {px2dp} from '../utils';
+import {appStore} from '../store/appStore';
+import {getThemeById} from '../constants/themes';
+import type {AppStackParamList, MainTabsParamList} from '../constants/types';
+import MyText from '../components/MyText';
 
+const Stack = createStackNavigator<AppStackParamList>();
+const Tab = createBottomTabNavigator<MainTabsParamList>();
 
-const Stack = createStackNavigator();
+const MainTabs: React.FC = () => {
+  const {config, favorites} = useSnapshot(appStore);
+  const theme = getThemeById(config.themeId);
+
+  return (
+    <Tab.Navigator
+      initialRouteName="NovelHome"
+      screenOptions={{
+        headerShown: false,
+        tabBarStyle: {
+          backgroundColor: theme.colors.surface,
+          borderTopColor: theme.colors.border,
+          borderTopWidth: 1,
+          height: px2dp(96),
+          paddingBottom: px2dp(10),
+          paddingTop: px2dp(8),
+        },
+        tabBarActiveTintColor: theme.colors.primary,
+        tabBarInactiveTintColor: theme.colors.textSecondary,
+        tabBarLabelStyle: {
+          fontSize: 12,
+          fontWeight: '600',
+        },
+      }}
+    >
+      <Tab.Screen
+        name="NovelHome"
+        component={NovelHomeScreen as React.ComponentType<any>}
+        options={{
+          title: '轻小说',
+          tabBarIcon: ({color}) => (
+            <MyText style={{color, fontSize: 16, fontWeight: '700'}}>文</MyText>
+          ),
+        }}
+      />
+      <Tab.Screen
+        name="Favorites"
+        component={FavoritesScreen as React.ComponentType<any>}
+        options={{
+          title: '收藏',
+          tabBarBadge: favorites.length > 0 ? favorites.length : undefined,
+          tabBarBadgeStyle: {
+            backgroundColor: theme.colors.primary,
+            color: theme.colors.primaryText,
+            fontSize: 10,
+            minWidth: 18,
+            height: 16,
+            lineHeight: 14,
+            paddingHorizontal: 4,
+            transform: [{translateX: 10}, {translateY: -2}],
+          },
+          tabBarIcon: ({color}) => (
+            <MyText style={{color, fontSize: 16, fontWeight: '700'}}>★</MyText>
+          ),
+        }}
+      />
+    </Tab.Navigator>
+  );
+};
 
 function StackScreens() {
+  const {config} = useSnapshot(appStore);
+  const theme = getThemeById(config.themeId);
+
   return (
-    <Stack.Navigator screenOptions={{headerShown: false}}>
-      <Stack.Screen name="HomeScreen" component={HomeScreen} initialParams={{routeMode: 'normal'}}/>
-      <Stack.Screen name="MangaDetailLoading" component={MangaDetailLoadingScreen}/>
-      <Stack.Screen name="MangaDetail" component={MangaDetailScreen}/>
-      <Stack.Screen name="MangaReader" component={MangaReaderScreen}/>
-      <Stack.Screen name="MangaNativeWebview" component={MangaNativeWebviewScreen}/>
-      <Stack.Screen name="Menu" component={MenuScreen}/>
-      <Stack.Screen name="ThreadNativeWebview" component={ThreadNativeWebviewScreen}/>
+    <Stack.Navigator initialRouteName="MainTabs" screenOptions={{headerShown: false}}>
+      <Stack.Screen name="MainTabs" component={MainTabs} />
+      <Stack.Screen
+        name="HomeScreen"
+        component={HomeScreen}
+        initialParams={{routeMode: 'normal'}}
+      />
+      <Stack.Screen
+        name="NovelReader"
+        component={NovelReaderScreen as React.ComponentType<any>}
+      />
+      <Stack.Screen
+        name="Favorites"
+        component={FavoritesScreen as React.ComponentType<any>}
+      />
+      <Stack.Screen name="MangaDetailLoading" component={MangaDetailLoadingScreen} />
+      <Stack.Screen name="MangaDetail" component={MangaDetailScreen} />
+      <Stack.Screen name="MangaReader" component={MangaReaderScreen} />
+      <Stack.Screen
+        name="MangaNativeWebview"
+        component={MangaNativeWebviewScreen as React.ComponentType<any>}
+      />
+      <Stack.Screen name="Menu" component={MenuScreen} />
+      <Stack.Screen
+        name="ThreadNativeWebview"
+        component={ThreadNativeWebviewScreen as React.ComponentType<any>}
+      />
       <Stack.Screen
         name="Comment"
         component={CommentScreen}
         options={{
           headerShown: true,
-          headerStyle: {backgroundColor: '#551200', height: px2dp(80)},
+          headerStyle: {backgroundColor: theme.colors.primary, height: px2dp(80)},
           headerStatusBarHeight: 0,
-          headerTintColor: '#fff',
+          headerTintColor: theme.colors.primaryText,
           headerTitleStyle: {fontWeight: 'normal'},
-          headerTitle: '评论区'
+          headerTitle: '评论区',
         }}
       />
     </Stack.Navigator>

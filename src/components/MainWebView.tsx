@@ -152,7 +152,7 @@ const MainWebView: React.FC = () => {
                   }
                 }));
               };
-              xhr.send(${tmp[hash].payload ? "'" + tmp[hash].payload + "'" : ''});
+              xhr.send(${tmp[hash].payload ? JSON.stringify(tmp[hash].payload) : ''});
             }
             getRes${hash}();
             true;

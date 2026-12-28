@@ -1,11 +1,14 @@
 import React from 'react';
 import {Modal, View, TouchableOpacity, StyleSheet} from 'react-native';
-import {px2dp} from "../utils";
-import MyText from "./MyText";
+import {useSnapshot} from 'valtio/react';
+import {px2dp} from '../utils';
+import {appStore} from '../store/appStore';
+import {getThemeById} from '../constants/themes';
+import MyText from './MyText';
 
 interface Button {
   description: string;
-  operation: () => void;
+  operation: (...args: any[]) => any;
 }
 
 interface MyModalProps {
@@ -13,29 +16,48 @@ interface MyModalProps {
   buttons: Button[];
   children: React.ReactNode;
   buttonShow?: boolean;
+  onRequestClose?: () => void;
 }
 
-const MyModal: React.FC<MyModalProps> = ({visible, buttons, children, buttonShow = true}) => {
+const MyModal: React.FC<MyModalProps> = ({
+  visible,
+  buttons,
+  children,
+  buttonShow = true,
+  onRequestClose,
+}) => {
+  const {config} = useSnapshot(appStore);
+  const theme = getThemeById(config.themeId);
+
   return (
     <Modal
       animationType="fade"
       transparent={true}
       visible={visible}
-      onRequestClose={() => {
-      }}
+      onRequestClose={onRequestClose ?? (() => {})}
     >
       <View style={styles.mask}>
-        <View style={styles.modalContainer}>
+        <View
+          style={[
+            styles.modalContainer,
+            {
+              backgroundColor: theme.colors.card,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
           {children}
-          {buttonShow &&
+          {buttonShow && (
             <View style={styles.modalButtons}>
-              {buttons.map(item => (
-                <TouchableOpacity key={item.description} onPress={item.operation}>
-                  <MyText style={styles.modalBtn}>{item.description}</MyText>
+              {buttons.map((item) => (
+                <TouchableOpacity key={item.description} onPress={() => item.operation()}>
+                  <MyText style={[styles.modalBtn, {color: theme.colors.primary}]}>
+                    {item.description}
+                  </MyText>
                 </TouchableOpacity>
               ))}
             </View>
-          }
+          )}
         </View>
       </View>
     </Modal>
@@ -47,20 +69,25 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.5)',
     justifyContent: 'center',
-    alignItems: 'center'
+    alignItems: 'center',
   },
   modalContainer: {
-    backgroundColor: '#f8f8e0',
-    width: px2dp(600),
-    padding: px2dp(20)
+    width: px2dp(620),
+    padding: px2dp(28),
+    borderRadius: px2dp(16),
+    borderWidth: 1,
   },
   modalButtons: {
-    flexDirection: "row",
-    justifyContent: "space-between"
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: px2dp(16),
   },
   modalBtn: {
-    fontWeight: "bold"
-  }
-})
+    fontWeight: 'bold',
+    fontSize: 15,
+    paddingHorizontal: px2dp(12),
+    paddingVertical: px2dp(6),
+  },
+});
 
 export default MyModal;

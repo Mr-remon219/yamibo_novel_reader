@@ -1,87 +1,94 @@
-import React, {createRef, useMemo, useState} from 'react';
-import {WebView} from "react-native-webview";
-import {getMobileThreadUrl} from "../constants/urls";
-import {WebViewOpenWindowEvent} from "react-native-webview/lib/WebViewTypes";
-import {View} from "react-native";
-import * as Linking from "expo-linking";
-import MyText from "../components/MyText";
-import {useBackHandler} from "@react-native-community/hooks";
-import {StatusBar} from "expo-status-bar";
-import {getQueryValue} from "../utils";
+import React, {useMemo, useRef, useState} from 'react';
+import {WebView, WebViewNavigation} from 'react-native-webview';
+import {getMobileThreadUrl} from '../constants/urls';
+import {WebViewMessageEvent, WebViewOpenWindowEvent} from 'react-native-webview/lib/WebViewTypes';
+import {View} from 'react-native';
+import * as Linking from 'expo-linking';
+import {useSnapshot} from 'valtio/react';
+import MyText from '../components/MyText';
+import {useBackHandler} from '@react-native-community/hooks';
+import {StatusBar} from 'expo-status-bar';
+import {getQueryValue} from '../utils';
+import {appStore} from '../store/appStore';
+import {getThemeById} from '../constants/themes';
 
-const CommentScreen: React.FC<{ route, navigation }> = ({route, navigation}) => {
-  const { id } = route.params as { id: string }
-  const [url, setUrl] = useState<string>(getMobileThreadUrl(id))
-  const webViewRef = createRef<WebView>();
-  const [prepared, setPrepared] = useState<boolean>(false)
-  const [loaded, setLoaded] = useState<boolean>(false)
+const CommentScreen: React.FC<{route: any; navigation: any}> = ({route, navigation}) => {
+  const {id} = route.params as {id: string};
+  const [url] = useState<string>(getMobileThreadUrl(id));
+  const webViewRef = useRef<WebView>(null);
+  const canGoBackRef = useRef<boolean>(false);
+  const [prepared, setPrepared] = useState<boolean>(false);
+  const [loaded, setLoaded] = useState<boolean>(false);
+  const {config} = useSnapshot(appStore);
+  const theme = getThemeById(config.themeId);
+
   useBackHandler(() => {
     if (navigation.isFocused()) {
-      // webViewRef.current?.goBack()
-      webViewRef.current?.injectJavaScript(`
-        ReactNativeWebView.postMessage(JSON.stringify({
-          'msgType': 'referrer',
-          'msg': {data: document.referrer}
-        }));
-        history.back();
-      `)
-      setLoaded(false)
-      return true
+      if (canGoBackRef.current && webViewRef.current) {
+        webViewRef.current.goBack();
+      } else {
+        navigation.goBack();
+      }
+      return true;
     } else {
-      return false
+      return false;
     }
-  })
+  });
+
+  const onNavigationStateChange = (navState: WebViewNavigation) => {
+    canGoBackRef.current = Boolean(navState.canGoBack);
+  };
+
   const onOpenWindow = (e: WebViewOpenWindowEvent) => {
-    const targetUrl = e.nativeEvent.targetUrl
-    console.log(targetUrl)
-    if(targetUrl.startsWith('http') && !targetUrl.includes('yamibo.com')){
-      Linking.openURL(targetUrl)
-    }else {
-      // if(targetUrl.includes('action=reply') || targetUrl.includes(id)) {
-      //
-      // }else
-      if(targetUrl.includes('thread-')) {
-        const id = targetUrl.split('-')[1]
-        // @ts-ignore
-        navigation.push('MangaDetailLoading', {id})
-      }else if(targetUrl.includes('mod=tag')) {
-        const id = getQueryValue(targetUrl, 'id')
-        // @ts-ignore
-        navigation.push('Menu', {id})
-      }else {
+    const targetUrl = e.nativeEvent.targetUrl;
+    console.log(targetUrl);
+    if (targetUrl.startsWith('http') && !targetUrl.includes('yamibo.com')) {
+      Linking.openURL(targetUrl);
+    } else {
+      if (targetUrl.includes('thread-')) {
+        const threadId = targetUrl.split('-')[1];
+        navigation.push('MangaDetailLoading', {id: threadId});
+      } else if (targetUrl.includes('mod=tag')) {
+        const tagId = getQueryValue(targetUrl, 'id');
+        navigation.push('Menu', {id: tagId});
+      } else {
         webViewRef.current?.injectJavaScript(`
           var aEle = document.createElement('a');
-          aEle.href = '${targetUrl}';
+          aEle.href = ${JSON.stringify(targetUrl)};
           document.body.appendChild(aEle);
           aEle.click();
           document.body.removeChild(aEle);
-        `)
-        setLoaded(false)
+        `);
+        setLoaded(false);
       }
     }
-  }
-  const onMessage = (e) => {
-    const data = JSON.parse(e.nativeEvent.data)
+  };
+
+  const onMessage = (e: WebViewMessageEvent) => {
+    const data = JSON.parse(e.nativeEvent.data);
     switch (data.msgType) {
       case 'ok': {
-        setPrepared(true)
-        break
+        setPrepared(true);
+        break;
       }
       case 'referrer': {
-        if(data.msg.data === '') {
+        if (data.msg.data === '') {
           navigation.goBack();
         }
-        break
+        break;
       }
       default:
-        console.log(data)
-        break
+        console.log(data);
+        break;
     }
-  }
+  };
+
   const onLoadEnd = () => {
-    setLoaded(true)
-  }
-  const script = useMemo(() => `
+    setLoaded(true);
+  };
+
+  const script = useMemo(
+    () => `
     document.addEventListener('DOMContentLoaded', function() {
       var style = document.createElement('style');
       style.type = 'text/css';
@@ -101,29 +108,31 @@ const CommentScreen: React.FC<{ route, navigation }> = ({route, navigation}) => 
         }
       });
       var author = document.querySelector('div.plc.cl');
-      var links = author.querySelectorAll('a.orange');
-      links.forEach(function(link) {
-          link.remove();
-      });
-      for (let i = 0; i < 100; i++) {
-        var elements = author.querySelectorAll('font');
-        elements.forEach(el => {
-          if (el.innerHTML.trim() === '<br>' || el.innerHTML === '') {
-            const newElement = document.createElement('br');
-            el.parentNode.replaceChild(newElement, el);
-          }
+      if (author) {
+        var links = author.querySelectorAll('a.orange');
+        links.forEach(function(link) {
+            link.remove();
         });
-      }
-      for (let i = 0; i < 100; i++) {
-        var elements = author.querySelectorAll('font');
-        elements.forEach(font => {
-            const lastChild = font.lastElementChild;
-            if (lastChild && lastChild.nodeName === 'BR') {
-                const br = lastChild.cloneNode();
-                font.removeChild(lastChild);
-                font.parentNode.insertBefore(br, font.nextSibling);
+        for (let i = 0; i < 100; i++) {
+          var elements = author.querySelectorAll('font');
+          elements.forEach(el => {
+            if (el.innerHTML.trim() === '<br>' || el.innerHTML === '') {
+              const newElement = document.createElement('br');
+              el.parentNode.replaceChild(newElement, el);
             }
-        });
+          });
+        }
+        for (let i = 0; i < 100; i++) {
+          var elements = author.querySelectorAll('font');
+          elements.forEach(font => {
+              const lastChild = font.lastElementChild;
+              if (lastChild && lastChild.nodeName === 'BR') {
+                  const br = lastChild.cloneNode();
+                  font.removeChild(lastChild);
+                  font.parentNode.insertBefore(br, font.nextSibling);
+              }
+          });
+        }
       }
       document.body.innerHTML = document.body.innerHTML.replace(/(<br\\s*\\/?>\\s*){3,}/g, "<br><br>");
       ReactNativeWebView.postMessage(JSON.stringify({
@@ -131,26 +140,30 @@ const CommentScreen: React.FC<{ route, navigation }> = ({route, navigation}) => 
         'msg': {}
       }));
     })
-  `, [])
+  `,
+    [],
+  );
+
   return (
-    <View style={{ flex: 1, backgroundColor: '#fcf4cf' }}>
-      <StatusBar backgroundColor={'#551200'}/>
-      {prepared && loaded ? null :
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center'}}>
-          <MyText>Loading...</MyText>
+    <View style={{flex: 1, backgroundColor: theme.colors.background}}>
+      <StatusBar style={theme.statusBarStyle} backgroundColor={theme.colors.primary} />
+      {prepared && loaded ? null : (
+        <View style={{flex: 1, alignItems: 'center', justifyContent: 'center'}}>
+          <MyText style={{color: theme.colors.text}}>Loading...</MyText>
         </View>
-      }
+      )}
       <WebView
         ref={webViewRef}
-        style={prepared && loaded ? { flex: 1 } : { flex: 0, height: 1, opacity: 0 }}
+        style={prepared && loaded ? {flex: 1} : {flex: 0, height: 1, opacity: 0}}
         source={{uri: url}}
+        onNavigationStateChange={onNavigationStateChange}
         onOpenWindow={onOpenWindow}
         onMessage={onMessage}
         onLoadEnd={onLoadEnd}
         injectedJavaScriptBeforeContentLoaded={script}
       />
     </View>
-  )
-}
+  );
+};
 
 export default CommentScreen;

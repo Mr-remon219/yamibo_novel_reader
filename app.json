@@ -1,8 +1,8 @@
 {
   "expo": {
-    "name": "300阅读器",
-    "slug": "yamibo_manga_reader",
-    "version": "1.1.1",
+    "name": "300轻小说",
+    "slug": "yamibo_novel_reader",
+    "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -22,7 +22,7 @@
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#ffffff"
       },
-      "package": "com.ducker.yamibo_manga_reader"
+      "package": "com.mrremon.yamibo_novel_reader"
     },
     "web": {
       "favicon": "./assets/favicon.png"

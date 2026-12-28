@@ -16,8 +16,60 @@ import {
   readDirectoryAsync,
   writeAsStringAsync
 } from "expo-file-system";
-import {getMobileThreadUrl, LOGIN_URL, NO_CACHE_LIST} from "../constants/urls";
-import {ENUM_READ_DIRECTION, ENUM_ROW_DIRECTION, ENUM_SETTING_DIRECTION} from "../constants/types";
+import {
+  buildFavoritesApiUrl,
+  buildFavoritesHtmlUrl,
+  buildForumListUrl,
+  buildNovelThreadUrl,
+  FAVORITE_ADD_URL,
+  FAVORITE_DELETE_URL,
+  getMobileThreadUrl,
+  LOGIN_URL,
+  NO_CACHE_LIST
+} from "../constants/urls";
+import {
+  ENUM_READ_DIRECTION,
+  ENUM_ROW_DIRECTION,
+  ENUM_SETTING_DIRECTION,
+  type FavoriteContentType,
+  type FavoriteItem,
+  type FavoriteReadStatus,
+  type NovelForumId,
+  type NovelForumSort,
+  type NovelReaderConfig,
+  type NovelReadProgressEntry,
+  type NovelThreadSummary,
+  type ParsedNovelForumPage,
+  type ParsedNovelThreadPage,
+  type ScriptConversionMode,
+  type ThemeId,
+} from "../constants/types";
+import {resolveThemeId} from "../constants/themes";
+import {resolveScriptConversionMode} from "./chineseConverter";
+import {
+  parseNovelForumPage,
+  parseNovelSearchResult,
+  parseNovelThreadPage,
+  replaceDecryptEmailInRoot,
+  shouldUseDocCache,
+} from "./novelParser";
+import {
+  applyAuthorUpdateCheck,
+  getLatestOpPostFromPosts,
+  hasAuthorUpdatedSinceRead,
+  inferContentTypeFromTitle,
+  inferSectionByFid,
+  mergeFavoriteLists,
+  normalizeFavoriteMetadata,
+  observeForumThreadUpdate,
+  parseFavoriteThreadsFromApi,
+  parseFavoriteThreadsFromHtml,
+  sanitizePoisonedFavoriteAuthors,
+  toggleFavoriteInList,
+  updateFavoriteCustomTagsInList,
+  updateFavoriteReadStatusInList,
+  updateFavoriteTagsInList,
+} from "./favoriteService";
 import {WIDTH} from "../constants/Dimensions";
 import {RefObject} from "react";
 import {WebView} from "react-native-webview";
@@ -26,10 +78,10 @@ import app from "../../App";
 
 const fileReader = new FileReader();
 
-export function webViewRedirectTo(url: String) {
+export function webViewRedirectTo(url: string) {
   appStore.webViewUrl = '';
   setImmediate(() => {
-    appStore.webViewUrl = url;
+    appStore.webViewUrl = String(url);
   });
 }
 
@@ -37,32 +89,36 @@ export function getHash() {
   return Math.random().toString(36).slice(2)
 }
 
-export function getDocByWebView(url: String, method = 'GET', timeout: number = 30000, payload = null) {
+export function getDocByWebView(
+  url: string,
+  method: string = 'GET',
+  timeout: number = 30000,
+  payload: string | null = null,
+  options?: { skipCache?: boolean },
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const cacheFlag = (()=>{
-      for (const flag of NO_CACHE_LIST) {
-        if (url.includes(flag)) return true
-      }
-      return false
-    })()
-    if (appStore.urlRequestCache.hasOwnProperty(url) && !cacheFlag) {
-      resolve(appStore.urlRequestCache[url])
+    const urlKey = String(url);
+    const useCache = shouldUseDocCache(urlKey, method, options?.skipCache, NO_CACHE_LIST);
+    if (useCache && Object.prototype.hasOwnProperty.call(appStore.urlRequestCache, urlKey)) {
+      resolve(appStore.urlRequestCache[urlKey]);
     } else {
       const hash = getHash()
       appStore.webViewRequest[hash] = {
         type: 'doc',
         method: method,
-        url: url,
+        url: urlKey,
         timeout: timeout,
         payload: payload
       }
-      let timer
+      let timer: ReturnType<typeof setTimeout>;
       const unsubscribe = subscribe(appStore.webViewResult, () => {
-        if (appStore.webViewResult.hasOwnProperty(hash)) {
+        if (Object.prototype.hasOwnProperty.call(appStore.webViewResult, hash)) {
           clearTimeout(timer);
           unsubscribe();
           if (appStore.webViewResult[hash].code === 200) {
-            appStore.urlRequestCache[url] = appStore.webViewResult[hash].result;
+            if (useCache) {
+              appStore.urlRequestCache[urlKey] = appStore.webViewResult[hash].result;
+            }
             resolve(appStore.webViewResult[hash].result);
           } else {
             reject(appStore.webViewResult[hash].result)
@@ -79,7 +135,7 @@ export function getDocByWebView(url: String, method = 'GET', timeout: number = 3
   })
 }
 
-export function getTitlesByWebView(url: String) {
+export function getTitlesByWebView(url: string): Promise<any[]> {
   return new Promise((resolve, reject) => {
     getDocByWebView(url).then(res => {
       const threadTitles = []
@@ -105,7 +161,7 @@ export function getTitlesByWebView(url: String) {
   })
 }
 
-export function getPicByWebView(url: String, method = 'GET', timeout: number = 30000) {
+export function getPicByWebView(url: string, method = 'GET', timeout: number = 30000): Promise<any> {
   return getImageInCache(url2FileName(url)).then(res => {
     if (res.exist) {
       return new Promise((resolve, reject) => {
@@ -163,7 +219,7 @@ export function getPicByWebView(url: String, method = 'GET', timeout: number = 3
     } else {
       return new Promise(async (resolve, reject) => {
         try {
-          const response = await fetch(url);
+          const response = await fetch(String(url));
           const imageBlob = await response.blob()
           fileReader.onload = () => {
             const base64Data = fileReader.result;
@@ -340,7 +396,7 @@ export function saveImageToCache(data, fileName, type) {
   });
 }
 
-export function getImageInCache(fileName) {
+export function getImageInCache(fileName: string): Promise<{ exist: boolean; uri?: string }> {
   return new Promise(async (resolve, reject) => {
     try {
       const fileUri = documentDirectory + 'cache/images/' + fileName;
@@ -401,7 +457,7 @@ export function getNextSearchPage(url) {
   })
 }
 
-export function searchThread(keyWords) {
+export function searchThread(keyWords: string): Promise<{ threadList: any[]; nextPageUrl: string }> {
   const url = addQueryParam('/search.php', {
     mod: 'forum',
     formhash: appStore.formHash,
@@ -517,22 +573,8 @@ function decodeEmail(encodedString) {
   return result;
 }
 
-function replaceDecryptEmail(element) {
-  let elements = element.querySelectorAll('a.__yjs_email__');
-  for (let i = 0; i < elements.length; i++) {
-    let encryptedEmail = elements[i].attributes['data-yjsemail'];
-    let decryptedEmail = decodeEmail(encryptedEmail);
-    let span = new HTMLElement('span', {}, '', null);
-    span.text = decryptedEmail;
-    let parent = elements[i].parentNode;
-    if (parent) {
-      let html = parent.innerHTML;
-      let oldElementHtml = elements[i].outerHTML;
-      let newElementHtml = span.outerHTML;
-      let replacedHtml = html.replace(oldElementHtml, newElementHtml);
-      parent.set_content(replacedHtml, {decodeEntities: true});
-    }
-  }
+function replaceDecryptEmail(element: HTMLElement) {
+  replaceDecryptEmailInRoot(element);
 }
 
 export function getThreadAuthorComment(id) {
@@ -636,22 +678,39 @@ export async function checkLogin() {
   })
 }
 
+function normalizeSemver(version?: string | null): string {
+  const cleaned = (version || '').trim().replace(/^v/i, '');
+  const parts = cleaned.split('.').map((p) => (p.trim() || '0'));
+  while (parts.length < 3) parts.push('0');
+  return parts.slice(0, 3).join('.');
+}
+
 export async function checkUpdate() {
   return new Promise<any>((resolve, reject) => {
-    fetch('https://api.github.com/repos/duck123ducker/yamibo_manga_reader/releases/latest').then(response => {
-      if (!response.ok) {
-        reject('网络请求错误')
-      }
-      return response.json();
-    })
-    .then(data => {
-      if (Application.nativeApplicationVersion !== data.tag_name.slice(1)) {
-        resolve({hasUpdate: true, data: {version: data.tag_name, info: data.body, url: data.html_url}})
-      } else {
-        resolve({hasUpdate: false})
-      }
-    })
-  })
+    fetch('https://api.github.com/repos/Mr-remon219/yamibo_novel_reader/releases/latest')
+      .then((response) => {
+        if (!response.ok) {
+          throw new Error('网络请求错误');
+        }
+        return response.json();
+      })
+      .then((data) => {
+        if (!data?.tag_name) {
+          resolve({hasUpdate: false});
+          return;
+        }
+        const current = normalizeSemver(Application.nativeApplicationVersion || '1.0.0');
+        const latest = normalizeSemver(String(data.tag_name));
+        if (current !== latest) {
+          resolve({hasUpdate: true, data: {version: data.tag_name, info: data.body, url: data.html_url}});
+        } else {
+          resolve({hasUpdate: false});
+        }
+      })
+      .catch((err) => {
+        reject(err);
+      });
+  });
 }
 
 export async function switchReadDirection() {
@@ -802,6 +861,596 @@ export const getSettingReadDirection = (): ENUM_SETTING_DIRECTION => {
       return ENUM_SETTING_DIRECTION.R_TO_L
     }else if(appStore.config.readRowDirection === ENUM_ROW_DIRECTION.L_TO_R) {
       return ENUM_SETTING_DIRECTION.L_TO_R
+    }
+  }
+  return ENUM_SETTING_DIRECTION.R_TO_L
+}
+
+export async function ensureFormHash(): Promise<string> {
+  if (appStore.formHash && appStore.formHash.trim()) {
+    return appStore.formHash.trim();
+  }
+  const html = await getDocByWebView(
+    'https://bbs.yamibo.com/forum.php?mobile=no',
+    'GET',
+    30000,
+    null,
+    { skipCache: true },
+  );
+  const root = parse(String(html));
+  const inputVal = root.querySelector('input[name="formhash"]')?.getAttribute('value')?.trim();
+  if (inputVal) {
+    appStore.formHash = inputVal;
+    return inputVal;
+  }
+  const regexMatch = String(html).match(/formhash=([a-f0-9]{6,16})/i);
+  if (regexMatch && regexMatch[1]) {
+    appStore.formHash = regexMatch[1];
+    return regexMatch[1];
+  }
+  throw new Error('无法获取 formhash，请先确认已登录百合会账号');
+}
+
+export async function getNovelForumList(
+  fid: NovelForumId,
+  page: number = 1,
+  sort: NovelForumSort = 'lastpost',
+  typeId?: string,
+  skipCache: boolean = false,
+): Promise<ParsedNovelForumPage> {
+  const url = buildForumListUrl(fid, page, sort, typeId);
+  const html = await getDocByWebView(url, 'GET', 30000, null, { skipCache });
+  return parseNovelForumPage(html, fid, page);
+}
+
+export async function searchNovelThreads(
+  keyword: string,
+  fids: NovelForumId[] = ['55', '49', '60'],
+): Promise<{ threads: NovelThreadSummary[]; nextPageUrl: string }> {
+  const formhash = await ensureFormHash();
+  const params = new URLSearchParams();
+  params.append('formhash', formhash);
+  params.append('srchtxt', keyword);
+  params.append('searchsubmit', 'yes');
+  const targetFids = fids && fids.length > 0 ? fids : (['55'] as NovelForumId[]);
+  for (const fid of targetFids) {
+    params.append('srchfid[]', fid);
+  }
+  const html = await getDocByWebView(
+    'https://bbs.yamibo.com/search.php?mod=forum&mobile=no',
+    'POST',
+    30000,
+    params.toString(),
+    { skipCache: true },
+  );
+  return parseNovelSearchResult(html);
+}
+
+export async function getNextNovelSearchPage(
+  nextPageUrl: string,
+): Promise<{ threads: NovelThreadSummary[]; nextPageUrl: string }> {
+  const fullUrl = nextPageUrl.startsWith('http')
+    ? nextPageUrl
+    : `https://bbs.yamibo.com/${nextPageUrl.replace(/^\//, '')}`;
+  const html = await getDocByWebView(fullUrl, 'GET', 30000, null, { skipCache: true });
+  return parseNovelSearchResult(html);
+}
+
+export async function getNovelThreadPage(
+  tid: string,
+  page: number = 1,
+  authorOnly: boolean = true,
+  authorId?: string,
+  skipCache: boolean = false,
+): Promise<ParsedNovelThreadPage> {
+  let resolvedAuthorId = authorId;
+  if (authorOnly && !resolvedAuthorId && page > 1) {
+    const page1Url = buildNovelThreadUrl(tid, 1, false);
+    const page1Html = await getDocByWebView(page1Url, 'GET', 30000, null, { skipCache });
+    const page1Parsed = parseNovelThreadPage(page1Html, tid, {
+      currentPage: 1,
+      authorOnly: false,
+    });
+    if (page1Parsed.accessDeniedReason) {
+      return page1Parsed;
+    }
+    resolvedAuthorId = page1Parsed.authorId;
+  }
+
+  const url = buildNovelThreadUrl(tid, page, authorOnly, resolvedAuthorId);
+  const html = await getDocByWebView(url, 'GET', 30000, null, { skipCache });
+  return parseNovelThreadPage(html, tid, {
+    currentPage: page,
+    authorOnly,
+    expectedAuthorId: resolvedAuthorId,
+  });
+}
+
+export async function syncRemoteFavorites(maxPages: number = 3): Promise<FavoriteItem[]> {
+  appStore.favoritesSyncStatus = {
+    ...appStore.favoritesSyncStatus,
+    syncing: true,
+    error: '',
+  };
+  try {
+    const remoteItems: FavoriteItem[] = [];
+    let memberUid = '';
+    let useHtmlFallback = false;
+
+    for (let page = 1; page <= maxPages; page++) {
+      if (!useHtmlFallback) {
+        const apiUrl = buildFavoritesApiUrl(page);
+        const raw = await getDocByWebView(apiUrl, 'GET', 30000, null, { skipCache: true });
+        let parsedJson: any = null;
+        try {
+          parsedJson = JSON.parse(raw);
+        } catch {
+          parsedJson = null;
+        }
+        if (parsedJson && parsedJson.Variables && Array.isArray(parsedJson.Variables.list)) {
+          if (!memberUid && parsedJson.Variables.member_uid) {
+            memberUid = String(parsedJson.Variables.member_uid).trim();
+          }
+          const pageItems = parseFavoriteThreadsFromApi(raw);
+          remoteItems.push(...pageItems);
+          const perPage = parseInt(String(parsedJson.Variables.perpage || '20'), 10) || 20;
+          const totalCount = parseInt(String(parsedJson.Variables.count || '0'), 10) || 0;
+          if (
+            pageItems.length === 0 ||
+            pageItems.length < perPage ||
+            (totalCount > 0 && remoteItems.length >= totalCount)
+          ) {
+            break;
+          }
+          continue;
+        } else {
+          useHtmlFallback = true;
+        }
+      }
+
+      if (useHtmlFallback) {
+        const htmlUrl = buildFavoritesHtmlUrl(page);
+        const html = await getDocByWebView(htmlUrl, 'GET', 30000, null, { skipCache: true });
+        const pageItems = parseFavoriteThreadsFromHtml(html);
+        remoteItems.push(...pageItems);
+        if (pageItems.length === 0 || !String(html).includes('class="nxt"')) {
+          break;
+        }
+      }
+    }
+
+    const sanitizedLocal = sanitizePoisonedFavoriteAuthors([...appStore.favorites], memberUid);
+    const merged = mergeFavoriteLists(
+      remoteItems,
+      sanitizedLocal.items,
+      {...appStore.deletedFavoriteIds},
+      appStore.readProgress,
+      appStore.novelReadProgress,
+    );
+    appStore.favorites = merged;
+    MMKVSetJson('favorites', merged);
+    appStore.favoritesSyncStatus = {
+      syncing: false,
+      lastSyncedAt: Date.now(),
+      error: '',
+    };
+    return merged;
+  } catch (err) {
+    appStore.favoritesSyncStatus = {
+      ...appStore.favoritesSyncStatus,
+      syncing: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+    throw err;
+  }
+}
+
+export async function toggleThreadFavorite(input: {
+  id: string;
+  title: string;
+  author?: string;
+  authorName?: string;
+  fid?: string;
+  contentType?: FavoriteContentType;
+}): Promise<{ isFavorited: boolean; remoteSynced: boolean }> {
+  const result = toggleFavoriteInList(
+    [...appStore.favorites],
+    {...appStore.deletedFavoriteIds},
+    input,
+  );
+  appStore.favorites = result.favorites;
+  appStore.deletedFavoriteIds = result.deletedFavoriteIds;
+  MMKVSetJson('favorites', result.favorites);
+  MMKVSetJson('deletedFavoriteIds', result.deletedFavoriteIds);
+
+  try {
+    const formhash = await ensureFormHash();
+    if (result.isFavorited) {
+      const payload = new URLSearchParams({
+        formhash,
+        id: input.id,
+        type: 'thread',
+        favoritesubmit: 'true',
+      }).toString();
+      await getDocByWebView(FAVORITE_ADD_URL, 'POST', 30000, payload, { skipCache: true });
+      return { isFavorited: true, remoteSynced: true };
+    } else if (result.removedFavId) {
+      const payload = new URLSearchParams({
+        formhash,
+        delfavorite: 'true',
+        deletesubmit: 'true',
+      });
+      payload.append('favorite[]', result.removedFavId);
+      await getDocByWebView(FAVORITE_DELETE_URL, 'POST', 30000, payload.toString(), {
+        skipCache: true,
+      });
+      return { isFavorited: false, remoteSynced: true };
+    }
+    return { isFavorited: result.isFavorited, remoteSynced: false };
+  } catch {
+    return { isFavorited: result.isFavorited, remoteSynced: false };
+  }
+}
+
+export async function getNovelThreadPageByUrl(
+  url: string,
+  tid: string,
+  options?: {
+    authorOnly?: boolean;
+    expectedAuthorId?: string;
+    skipCache?: boolean;
+    fallbackPage?: number;
+  },
+): Promise<ParsedNovelThreadPage> {
+  const fullUrl = url.startsWith('http')
+    ? url
+    : `https://bbs.yamibo.com/${url.replace(/^\//, '')}`;
+  const html = await getDocByWebView(fullUrl, 'GET', 30000, null, {
+    skipCache: Boolean(options?.skipCache),
+  });
+  return parseNovelThreadPage(html, tid, {
+    currentPage: options?.fallbackPage && options.fallbackPage > 0 ? options.fallbackPage : 1,
+    authorOnly: options?.authorOnly ?? false,
+    expectedAuthorId: options?.expectedAuthorId,
+  });
+}
+
+export function observeNovelForumThreadsForUpdates(threads: NovelThreadSummary[]): void {
+  if (!Array.isArray(threads) || threads.length === 0 || appStore.favorites.length === 0) {
+    return;
+  }
+  const byId = new Map<string, NovelThreadSummary>();
+  for (const t of threads) {
+    if (t && t.id) byId.set(t.id, t);
+  }
+  let changed = false;
+  const nextFavorites = appStore.favorites.map((fav) => {
+    const matched = byId.get(fav.id);
+    if (!matched) return fav;
+    const updated = observeForumThreadUpdate(fav, matched);
+    if (updated !== fav) {
+      changed = true;
+    }
+    return updated;
+  });
+  if (changed) {
+    appStore.favorites = nextFavorites;
+    MMKVSetJson('favorites', nextFavorites);
+  }
+}
+
+export async function checkFavoriteAuthorUpdates(
+  onProgress?: (done: number, total: number) => void,
+): Promise<{ checked: number; updatedCount: number; failed: number }> {
+  // Check novel favorites (including legacy 'other' items whose titles indicate novels or have novel progress)
+  // that actually have a read baseline (read/finished/in-progress)
+  const candidates = appStore.favorites.filter((item) => {
+    const effectiveType = normalizeFavoriteMetadata(item).contentType;
+    const isNovelLike =
+      effectiveType === 'novel' ||
+      Boolean(appStore.novelReadProgress[item.id]);
+    const hasBaseline =
+      Boolean(item.lastReadAuthorPostPid) ||
+      Boolean(item.lastReadAuthorPostTime) ||
+      Boolean(item.lastReadAt) ||
+      item.readStatus === 'finished' ||
+      item.readStatus === 'reading';
+    return isNovelLike && hasBaseline;
+  });
+  // Prioritize finished/reading items first so the most relevant threads get checked first
+  const ordered = [...candidates].sort((a, b) => {
+    const rank = (status: FavoriteReadStatus) =>
+      status === 'finished' ? 0 : status === 'reading' ? 1 : 2;
+    return rank(a.readStatus) - rank(b.readStatus) || (b.lastReadAt || 0) - (a.lastReadAt || 0);
+  });
+
+  const total = ordered.length;
+  if (total === 0) {
+    onProgress?.(0, 0);
+    return { checked: 0, updatedCount: 0, failed: 0 };
+  }
+
+  let done = 0;
+  let updatedCount = 0;
+  let failed = 0;
+  const patchMap = new Map<string, FavoriteItem>();
+
+  const checkOne = async (fav: FavoriteItem) => {
+    try {
+      let authorId = fav.author || undefined;
+      let resolvedFid = fav.fid;
+      let resolvedSectionName = fav.sectionName;
+      let resolvedAuthorName = fav.authorName;
+
+      // Always resolve OP authorId from page 1 first if missing — never guess OP from page > 1 allPosts[0]
+      let parsed: ParsedNovelThreadPage;
+      const resolveFromPage1 = async () => {
+        const p1 = await getNovelThreadPage(fav.id, 1, false, undefined, true);
+        if (p1.accessDeniedReason) {
+          return { denied: true as const, page: p1 };
+        }
+        if (p1.authorId) {
+          authorId = p1.authorId;
+        }
+        if (p1.fid && !resolvedFid) resolvedFid = p1.fid;
+        if (p1.sectionName && !resolvedSectionName) resolvedSectionName = p1.sectionName;
+        if (p1.authorName && (!resolvedAuthorName || resolvedAuthorName === '未知作者')) {
+          resolvedAuthorName = p1.authorName;
+        }
+        let target = p1;
+        if (authorId && p1.maxPage > 1) {
+          const opPage1 = await getNovelThreadPage(fav.id, 1, true, authorId, true);
+          if (!opPage1.accessDeniedReason) {
+            target = opPage1;
+            if (opPage1.maxPage > opPage1.currentPage) {
+              const lastOpPage = await getNovelThreadPage(fav.id, opPage1.maxPage, true, authorId, true);
+              if (!lastOpPage.accessDeniedReason) {
+                target = lastOpPage;
+              }
+            }
+          }
+        }
+        return { denied: false as const, page: target };
+      };
+
+      if (!authorId) {
+        const res = await resolveFromPage1();
+        if (res.denied) return;
+        parsed = res.page;
+      } else {
+        const startPage = Math.max(1, fav.lastReadMaxPage || 1);
+        parsed = await getNovelThreadPage(fav.id, startPage, true, authorId, true);
+        if (parsed.accessDeniedReason) {
+          return;
+        }
+        if (parsed.fid && !resolvedFid) resolvedFid = parsed.fid;
+        if (parsed.sectionName && !resolvedSectionName) resolvedSectionName = parsed.sectionName;
+        if (parsed.authorName && (!resolvedAuthorName || resolvedAuthorName === '未知作者')) {
+          resolvedAuthorName = parsed.authorName;
+        }
+        if (parsed.maxPage > parsed.currentPage) {
+          const lastOpPage = await getNovelThreadPage(fav.id, parsed.maxPage, true, authorId, true);
+          if (!lastOpPage.accessDeniedReason) {
+            parsed = lastOpPage;
+          }
+        } else if (parsed.posts.length === 0) {
+          // Either startPage exceeded authorOnly maxPage, or stored authorId was wrong/poisoned
+          const page1Op = await getNovelThreadPage(fav.id, 1, true, authorId, true);
+          if (page1Op.accessDeniedReason) {
+            return;
+          }
+          if (page1Op.posts.length === 0) {
+            // Wrong authorId (e.g., old myfavthread bookmarker uid) — re-resolve true OP from page 1
+            authorId = undefined;
+            const res = await resolveFromPage1();
+            if (res.denied) return;
+            parsed = res.page;
+          } else {
+            parsed = page1Op;
+            if (page1Op.maxPage > 1) {
+              const lastOpPage = await getNovelThreadPage(fav.id, page1Op.maxPage, true, authorId, true);
+              if (!lastOpPage.accessDeniedReason) {
+                parsed = lastOpPage;
+              }
+            }
+          }
+        }
+      }
+
+      // Never fall back to non-OP posts — only real OP posts may trigger an update flag
+      const opPosts = parsed.posts.filter((p) => p.isOp === true);
+      const latest = opPosts.length > 0 ? getLatestOpPostFromPosts(opPosts) : null;
+      const secInfo = resolvedFid ? inferSectionByFid(resolvedFid) : undefined;
+      const basePatched = normalizeFavoriteMetadata({
+        ...fav,
+        author: authorId || fav.author || '',
+        authorName: resolvedAuthorName || fav.authorName,
+        fid: resolvedFid,
+        sectionName: resolvedSectionName || secInfo?.sectionName,
+        contentType:
+          secInfo && secInfo.contentType !== 'other' ? secInfo.contentType : fav.contentType,
+      });
+      if (latest) {
+        const nextFav = applyAuthorUpdateCheck(basePatched, latest);
+        patchMap.set(fav.id, nextFav);
+        if (nextFav.hasAuthorUpdate) {
+          updatedCount += 1;
+        }
+      } else if (basePatched !== fav) {
+        patchMap.set(fav.id, basePatched);
+      }
+    } catch {
+      failed += 1;
+    } finally {
+      done += 1;
+      onProgress?.(done, total);
+    }
+  };
+
+  // Gentle concurrency of 2 to avoid overloading the forum
+  for (let i = 0; i < ordered.length; i += 2) {
+    const batch = ordered.slice(i, i + 2);
+    await Promise.all(batch.map((item) => checkOne(item)));
+  }
+
+  if (patchMap.size > 0) {
+    const nextFavorites = appStore.favorites.map((fav) => patchMap.get(fav.id) || fav);
+    appStore.favorites = nextFavorites;
+    MMKVSetJson('favorites', nextFavorites);
+  }
+
+  return { checked: total - failed, updatedCount, failed };
+}
+
+export function updateFavoriteTags(id: string, tags: string[]): void {
+  const next = updateFavoriteTagsInList([...appStore.favorites], id, tags);
+  appStore.favorites = next;
+  MMKVSetJson('favorites', next);
+}
+
+export function updateFavoriteCustomTags(id: string, customTags: string[]): void {
+  const next = updateFavoriteCustomTagsInList([...appStore.favorites], id, customTags);
+  appStore.favorites = next;
+  MMKVSetJson('favorites', next);
+}
+
+export function updateFavoriteReadStatus(id: string, readStatus: FavoriteReadStatus): void {
+  const next = updateFavoriteReadStatusInList([...appStore.favorites], id, readStatus);
+  appStore.favorites = next;
+  MMKVSetJson('favorites', next);
+}
+
+export function setThemeId(themeId: ThemeId): void {
+  appStore.config.themeId = resolveThemeId(themeId);
+  saveConfig();
+}
+
+export function setScriptConversionMode(mode: ScriptConversionMode): void {
+  appStore.config.scriptConversion = resolveScriptConversionMode(mode);
+  saveConfig();
+}
+
+export function updateNovelReaderConfig(patch: Partial<NovelReaderConfig>): void {
+  appStore.config.novelReader = Object.assign({}, appStore.config.novelReader, patch);
+  saveConfig();
+}
+
+export function saveNovelReadProgress(
+  entry: NovelReadProgressEntry,
+  meta?: {
+    fid?: string;
+    sectionName?: string;
+    authorId?: string;
+  },
+): void {
+  const prevProgress = appStore.novelReadProgress[entry.tid];
+  const prevPidNum =
+    prevProgress?.lastSeenAuthorPid && /^\d+$/.test(prevProgress.lastSeenAuthorPid)
+      ? parseInt(prevProgress.lastSeenAuthorPid, 10)
+      : 0;
+  const nextPidNum =
+    entry.lastSeenAuthorPid && /^\d+$/.test(entry.lastSeenAuthorPid)
+      ? parseInt(entry.lastSeenAuthorPid, 10)
+      : 0;
+  const mergedEntry: NovelReadProgressEntry = {
+    ...entry,
+    lastSeenAuthorPid:
+      nextPidNum > prevPidNum
+        ? entry.lastSeenAuthorPid
+        : prevProgress?.lastSeenAuthorPid || entry.lastSeenAuthorPid,
+    lastSeenAuthorPostTime:
+      Math.max(prevProgress?.lastSeenAuthorPostTime || 0, entry.lastSeenAuthorPostTime || 0) ||
+      undefined,
+    lastSeenAuthorPostDate:
+      (entry.lastSeenAuthorPostTime || 0) >= (prevProgress?.lastSeenAuthorPostTime || 0) &&
+      entry.lastSeenAuthorPostDate
+        ? entry.lastSeenAuthorPostDate
+        : prevProgress?.lastSeenAuthorPostDate || entry.lastSeenAuthorPostDate,
+    lastSeenMaxPage:
+      Math.max(prevProgress?.lastSeenMaxPage || 0, entry.lastSeenMaxPage || 0) || undefined,
+  };
+
+  appStore.novelReadProgress[entry.tid] = mergedEntry;
+  MMKVSetJson('novelReadProgress', appStore.novelReadProgress);
+
+  const favIndex = appStore.favorites.findIndex((item) => item.id === entry.tid);
+  if (favIndex !== -1) {
+    const existing = appStore.favorites[favIndex];
+    const nextSummary = mergedEntry.chapterTitle
+      ? `P.${mergedEntry.page} · ${mergedEntry.chapterTitle}`
+      : `P.${mergedEntry.page}`;
+    const existingBasePidNum =
+      existing.lastReadAuthorPostPid && /^\d+$/.test(existing.lastReadAuthorPostPid)
+        ? parseInt(existing.lastReadAuthorPostPid, 10)
+        : 0;
+    const seenPidNum =
+      mergedEntry.lastSeenAuthorPid && /^\d+$/.test(mergedEntry.lastSeenAuthorPid)
+        ? parseInt(mergedEntry.lastSeenAuthorPid, 10)
+        : 0;
+
+    const nextFid = existing.fid || meta?.fid;
+    const secInfo = nextFid ? inferSectionByFid(nextFid) : undefined;
+    const nextSectionName = existing.sectionName || meta?.sectionName || secInfo?.sectionName;
+    const nextAuthor = existing.author || meta?.authorId || '';
+    const nextAuthorName =
+      existing.authorName && existing.authorName !== '未知作者'
+        ? existing.authorName
+        : mergedEntry.authorName || existing.authorName;
+    const nextReadStatus: FavoriteReadStatus =
+      existing.readStatus === 'unread' ? 'reading' : existing.readStatus;
+    const nextBasePid =
+      seenPidNum > existingBasePidNum
+        ? mergedEntry.lastSeenAuthorPid
+        : existing.lastReadAuthorPostPid;
+    const nextBaseTime =
+      Math.max(existing.lastReadAuthorPostTime || 0, mergedEntry.lastSeenAuthorPostTime || 0) ||
+      undefined;
+    const nextBaseDate =
+      (mergedEntry.lastSeenAuthorPostTime || 0) >= (existing.lastReadAuthorPostTime || 0) &&
+      mergedEntry.lastSeenAuthorPostDate
+        ? mergedEntry.lastSeenAuthorPostDate
+        : existing.lastReadAuthorPostDate;
+    const nextMaxPage =
+      Math.max(existing.lastReadMaxPage || 0, mergedEntry.lastSeenMaxPage || 0) || undefined;
+
+    const updatedItem: FavoriteItem = normalizeFavoriteMetadata({
+      ...existing,
+      fid: nextFid,
+      sectionName: nextSectionName,
+      contentType:
+        secInfo && secInfo.contentType !== 'other' ? secInfo.contentType : existing.contentType,
+      author: nextAuthor,
+      authorName: nextAuthorName,
+      lastReadAt: mergedEntry.updatedAt,
+      lastReadSummary: nextSummary,
+      readStatus: nextReadStatus,
+      lastReadAuthorPostPid: nextBasePid,
+      lastReadAuthorPostTime: nextBaseTime,
+      lastReadAuthorPostDate: nextBaseDate,
+      lastReadMaxPage: nextMaxPage,
+    });
+    updatedItem.hasAuthorUpdate = hasAuthorUpdatedSinceRead(updatedItem);
+
+    // Avoid unnecessary global favorites array churn if no displayed/tracked field changed meaningfully
+    const materialChange =
+      updatedItem.fid !== existing.fid ||
+      updatedItem.sectionName !== existing.sectionName ||
+      updatedItem.contentType !== existing.contentType ||
+      updatedItem.author !== existing.author ||
+      updatedItem.authorName !== existing.authorName ||
+      updatedItem.lastReadSummary !== existing.lastReadSummary ||
+      updatedItem.readStatus !== existing.readStatus ||
+      updatedItem.lastReadAuthorPostPid !== existing.lastReadAuthorPostPid ||
+      updatedItem.lastReadAuthorPostTime !== existing.lastReadAuthorPostTime ||
+      updatedItem.lastReadMaxPage !== existing.lastReadMaxPage ||
+      updatedItem.hasAuthorUpdate !== existing.hasAuthorUpdate ||
+      Math.abs((updatedItem.lastReadAt || 0) - (existing.lastReadAt || 0)) > 5000;
+
+    if (materialChange) {
+      const nextFavorites = [...appStore.favorites];
+      nextFavorites[favIndex] = updatedItem;
+      appStore.favorites = nextFavorites;
+      MMKVSetJson('favorites', nextFavorites);
     }
   }
 }

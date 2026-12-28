@@ -10,12 +10,13 @@ const MangaCoverImageLazyLoad: React.FC<{ mode: string, id: string, author: stri
     const [visible, setVisible] = useState(false);
     const [loaded, setLoaded] = useState(false);
     const handleLayout = (event: LayoutChangeEvent) => {
-      if (mode === 'scrollView') {
+      if (mode === 'scrollView' && imageRef.current && scrollViewRef.current) {
         imageRef.current.measureLayout(
           scrollViewRef.current,
           (x, y, width, height) => {
             setMeasureY(y);
-          }
+          },
+          () => {},
         );
       }
     }

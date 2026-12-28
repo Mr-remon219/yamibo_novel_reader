@@ -13,15 +13,24 @@ const MangaCoverImage: React.FC<{ id: string, author: string, width: number, hei
     const [loaded, setLoaded] = useState(false);
     const [url, setUrl] = useState('')
     useEffect(() => {
-      getThreadsImageListByWebView(id, author).then(imgList => {
-        if (imgList[0].endsWith('gif')) {
-          setUrl(String(imgList[1]))
-        } else {
-          setUrl(String(imgList[0]))
-        }
-        setLoaded(true)
-      })
-    }, [])
+      let cancelled = false;
+      getThreadsImageListByWebView(id, author)
+        .then((imgList) => {
+          if (cancelled || !Array.isArray(imgList) || imgList.length === 0) {
+            return;
+          }
+          const picked =
+            imgList.length > 1 && String(imgList[0]).endsWith('gif')
+              ? imgList[1]
+              : imgList[0];
+          setUrl(String(picked));
+          setLoaded(true);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [id, author]);
     if (!loaded) {
       return <></>;
     }
