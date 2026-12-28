@@ -8,6 +8,7 @@ const Splash: React.FC = () => {
       <Image
         style={styles.image}
         contentFit="cover"
+        cachePolicy="none"
         source={require('../../assets/splash.png')}
       />
     </View>
