@@ -1,13 +1,13 @@
-import React, {useState} from 'react';
-import {ScrollView, StyleSheet, TouchableOpacity, View} from 'react-native';
-import {useSnapshot} from 'valtio/react';
-import {checkUpdate, px2dp} from '../utils';
+import React, { useState } from 'react';
+import { Platform, ScrollView, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { useSnapshot } from 'valtio/react';
+import { checkUpdate, px2dp } from '../utils';
 import MyText from '../components/MyText';
-import {Image} from 'expo-image';
-import {StatusBar} from 'expo-status-bar';
+import { Image } from 'expo-image';
+import { StatusBar } from 'expo-status-bar';
 import LoadingModal from '../components/LoadingModal';
 import Toast from 'react-native-root-toast';
-import * as Application from 'expo-application';
+import { nativeApplicationVersion } from '../platform/application';
 import * as Linking from 'expo-linking';
 import {appStore} from '../store/appStore';
 import OptionsContainer from '../components/OptionsContainer';
@@ -39,8 +39,9 @@ const AboutScreen: React.FC<{navigation: any}> = ({navigation}) => {
     }
   };
 
-  const rawVersion = Application.nativeApplicationVersion ?? '1.2.0';
+  const rawVersion = nativeApplicationVersion ?? '1.3.0';
   const displayVersion = `v${rawVersion.replace(/^(\d+\.\d+)\.0$/, '$1')}`;
+  const isWeb = Platform.OS === 'web';
 
   const aboutOptions: Options = [
     {
@@ -101,28 +102,47 @@ const AboutScreen: React.FC<{navigation: any}> = ({navigation}) => {
       <LoadingModal visible={checking} message={'检查更新中...'} />
       <View
         style={{
-          height: px2dp(100),
+          height: isWeb ? 54 : px2dp(100),
           flexDirection: 'row',
           backgroundColor: theme.colors.surfaceAlt,
+          borderBottomWidth: isWeb ? 1 : 0,
+          borderBottomColor: theme.colors.divider,
           alignItems: 'center',
           justifyContent: 'center',
           position: 'relative',
         }}
       >
-        <MyText style={{fontSize: 18, color: theme.colors.text}}>更新与支持</MyText>
+        <MyText style={{fontSize: 18, fontWeight: isWeb ? '700' : '400', color: theme.colors.text}}>
+          更新与支持
+        </MyText>
         <TouchableOpacity
           onPress={navigation.goBack}
-          style={{height: px2dp(60), width: px2dp(60), position: 'absolute', left: px2dp(20)}}
+          style={{
+            height: isWeb ? 36 : px2dp(60),
+            width: isWeb ? 68 : px2dp(60),
+            position: 'absolute',
+            left: isWeb ? 16 : px2dp(20),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
         >
-          <Image
-            style={{height: px2dp(60), width: px2dp(60)}}
-            tintColor={theme.colors.text}
-            source={{uri: BACK_ICON}}
-          />
+          {isWeb ? (
+            <MyText style={{fontSize: 14, fontWeight: '600', color: theme.colors.text}}>
+              ← 返回
+            </MyText>
+          ) : (
+            <Image
+              style={{height: px2dp(60), width: px2dp(60)}}
+              tintColor={theme.colors.text}
+              source={{uri: BACK_ICON}}
+            />
+          )}
         </TouchableOpacity>
         <StatusBar style={theme.statusBarStyle} backgroundColor={theme.colors.surfaceAlt} />
       </View>
-      <OptionsContainer options={aboutOptions} />
+      <View style={isWeb ? styles.desktopContent : undefined}>
+        <OptionsContainer options={aboutOptions} />
+      </View>
     </ScrollView>
   );
 };
@@ -130,6 +150,12 @@ const AboutScreen: React.FC<{navigation: any}> = ({navigation}) => {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+  },
+  desktopContent: {
+    width: '100%',
+    maxWidth: 820,
+    alignSelf: 'center',
+    paddingVertical: 16,
   },
 });
 

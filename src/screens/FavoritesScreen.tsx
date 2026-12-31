@@ -3,11 +3,13 @@ import {
   ActivityIndicator,
   FlatList,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   StyleSheet,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { DrawerActions, StackActions, useNavigation } from '@react-navigation/native';
@@ -80,6 +82,9 @@ const FavoritesScreen: React.FC = () => {
   const theme = getThemeById(snap.config.themeId);
   const { colors } = theme;
   const scriptConversion = resolveScriptConversionMode(snap.config.scriptConversion);
+  const { width: windowWidth } = useWindowDimensions();
+  const isWeb = Platform.OS === 'web';
+  const numColumns = windowWidth >= 1180 ? 3 : windowWidth >= 720 ? 2 : 1;
 
   const [filter, setFilter] = useState<FavoriteFilterState>(DEFAULT_FILTER);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -270,14 +275,15 @@ const FavoritesScreen: React.FC = () => {
       const customTags = getItemCustomTags(item);
 
       return (
-        <TouchableOpacity
-          activeOpacity={0.8}
-          onPress={() => handleOpenItem(item)}
-          style={[
-            styles.card,
-            { backgroundColor: colors.card, borderColor: item.hasAuthorUpdate ? colors.primary : colors.border },
-          ]}
-        >
+        <View style={numColumns > 1 ? { width: `${100 / numColumns}%` } : undefined}>
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => handleOpenItem(item)}
+            style={[
+              styles.card,
+              { backgroundColor: colors.card, borderColor: item.hasAuthorUpdate ? colors.primary : colors.border },
+            ]}
+          >
           <View style={styles.cardTopRow}>
             <View style={styles.badgeGroup}>
               <View
@@ -422,10 +428,12 @@ const FavoritesScreen: React.FC = () => {
             </TouchableOpacity>
           </View>
         </TouchableOpacity>
+        </View>
       );
     },
     [
       colors,
+      numColumns,
       scriptConversion,
       handleOpenItem,
       handleCycleReadStatus,
@@ -446,12 +454,14 @@ const FavoritesScreen: React.FC = () => {
           { backgroundColor: colors.surfaceAlt, borderBottomColor: colors.divider },
         ]}
       >
-        <TouchableOpacity
-          onPress={handleOpenDrawer}
-          style={[styles.iconBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
-        >
-          <MyText style={{ fontSize: 18, color: colors.text }}>☰</MyText>
-        </TouchableOpacity>
+        {!isWeb ? (
+          <TouchableOpacity
+            onPress={handleOpenDrawer}
+            style={[styles.iconBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
+          >
+            <MyText style={{ fontSize: 18, color: colors.text }}>☰</MyText>
+          </TouchableOpacity>
+        ) : null}
 
         <View style={styles.headerTitleBox}>
           <MyText style={[styles.headerTitle, { color: colors.text }]}>
@@ -496,11 +506,14 @@ const FavoritesScreen: React.FC = () => {
 
       {/* Favorites List */}
       <FlatList
+        key={`fav-grid-${numColumns}`}
         data={filteredFavorites}
+        numColumns={numColumns}
+        columnWrapperStyle={numColumns > 1 ? styles.gridRow : undefined}
         keyExtractor={(item) => item.id}
         renderItem={renderFavoriteCard}
         removeClippedSubviews={false}
-        extraData={`${theme.id}:${scriptConversion}:${updatedCount}:${allFavorites.length}`}
+        extraData={`${theme.id}:${scriptConversion}:${updatedCount}:${allFavorites.length}:${numColumns}`}
         contentContainerStyle={
           filteredFavorites.length === 0 ? styles.emptyContainer : styles.listContent
         }
@@ -788,10 +801,14 @@ const styles = StyleSheet.create({
   },
   modalCard: {
     width: '100%',
-    maxWidth: 360,
+    maxWidth: Platform.OS === 'web' ? 460 : 360,
     borderRadius: 14,
     borderWidth: 1,
     padding: 16,
+  },
+  gridRow: {
+    paddingHorizontal: 4,
+    alignItems: 'stretch',
   },
   modalTitle: {
     fontSize: 16,

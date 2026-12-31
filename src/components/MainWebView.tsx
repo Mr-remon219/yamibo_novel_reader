@@ -1,263 +1,370 @@
-import React, {createRef, useEffect} from "react";
-import {useSnapshot} from "valtio/react";
-import {appStore} from "../store/appStore";
-import {WebView, WebViewNavigation} from "react-native-webview";
-import {subscribe} from "valtio";
-import {NativeSyntheticEvent} from "react-native";
-import {WebViewMessage} from "react-native-webview/lib/WebViewTypes";
-import {getSignedUrl} from "../utils";
+import React, { useEffect, useRef } from "react";
+import { useSnapshot } from "valtio/react";
+import { appStore } from "../store/appStore";
+import { WebView, WebViewNavigation } from "react-native-webview";
+import { subscribe } from "valtio";
+import { NativeSyntheticEvent } from "react-native";
+import { WebViewMessage } from "react-native-webview/lib/WebViewTypes";
+import { getSignedUrl } from "../utils";
+import { resolveWebViewResponse } from "../utils/webViewBridge";
+
+type WebViewPostMessage = {
+  msgType: string;
+  msg: any;
+};
+
+function buildRequestScript(hash: string, req: any): string {
+  const safeHash = JSON.stringify(String(hash));
+  const safeUrl = JSON.stringify(String(req.url || ''));
+  const safeMethod = JSON.stringify(String(req.method || 'GET'));
+  const safeType = JSON.stringify(String(req.type || 'doc'));
+  const safeTimeout = Number.isFinite(Number(req.timeout)) ? Number(req.timeout) : 30000;
+  const safePayload = req.payload ? JSON.stringify(String(req.payload)) : 'null';
+
+  if (req.type === 'pic') {
+    return `
+      (function() {
+        var hash = ${safeHash};
+        var url = ${safeUrl};
+        var timeout = ${safeTimeout};
+        var reqType = ${safeType};
+        var responded = false;
+        function postReply(payload) {
+          if (responded) return;
+          responded = true;
+          try {
+            ReactNativeWebView.postMessage(JSON.stringify({
+              msgType: reqType,
+              msg: payload
+            }));
+          } catch (e) {}
+        }
+        var xhr = new XMLHttpRequest();
+        xhr.open(${safeMethod}, url, true);
+        xhr.setRequestHeader("Cache-Control", "max-age=3600");
+        xhr.timeout = timeout;
+        xhr.responseType = 'blob';
+        xhr.onload = function () {
+          if (xhr.status === 200) {
+            var reader = new FileReader();
+            reader.onloadend = function () {
+              var result = reader.result;
+              if (typeof result !== 'string' || !result) {
+                postReply({ hash: hash, url: url, timeout: timeout, code: 602, result: 'emptyImageData' });
+                return;
+              }
+              var img = new Image();
+              img.onload = function() {
+                postReply({
+                  hash: hash,
+                  url: url,
+                  timeout: timeout,
+                  code: 200,
+                  result: result,
+                  width: this.naturalWidth || 0,
+                  height: this.naturalHeight || 0
+                });
+              };
+              img.onerror = function() {
+                postReply({
+                  hash: hash,
+                  url: url,
+                  timeout: timeout,
+                  code: 602,
+                  result: 'imageDecodeError'
+                });
+              };
+              img.onabort = function() {
+                postReply({
+                  hash: hash,
+                  url: url,
+                  timeout: timeout,
+                  code: 602,
+                  result: 'imageDecodeAborted'
+                });
+              };
+              img.src = result;
+            };
+            reader.onerror = function () {
+              postReply({
+                hash: hash,
+                url: url,
+                timeout: timeout,
+                code: 602,
+                result: 'fileReaderError'
+              });
+            };
+            reader.onabort = function () {
+              postReply({
+                hash: hash,
+                url: url,
+                timeout: timeout,
+                code: 602,
+                result: 'fileReaderAborted'
+              });
+            };
+            reader.readAsDataURL(xhr.response);
+          } else {
+            postReply({
+              hash: hash,
+              url: url,
+              timeout: timeout,
+              code: xhr.status || 601,
+              result: String(xhr.status || 'httpError')
+            });
+          }
+        };
+        xhr.ontimeout = function () {
+          postReply({
+            hash: hash,
+            url: url,
+            timeout: timeout,
+            code: 600,
+            result: 'timeoutError'
+          });
+        };
+        xhr.onerror = function () {
+          postReply({
+            hash: hash,
+            url: url,
+            timeout: timeout,
+            code: 601,
+            result: 'unknownError'
+          });
+        };
+        xhr.onabort = function () {
+          postReply({
+            hash: hash,
+            url: url,
+            timeout: timeout,
+            code: 601,
+            result: 'abortedError'
+          });
+        };
+        xhr.send(${safePayload});
+      })();
+      true;
+    `;
+  }
+
+  return `
+    (function() {
+      var hash = ${safeHash};
+      var url = ${safeUrl};
+      var timeout = ${safeTimeout};
+      var reqType = ${safeType};
+      var responded = false;
+      function postReply(payload) {
+        if (responded) return;
+        responded = true;
+        try {
+          ReactNativeWebView.postMessage(JSON.stringify({
+            msgType: reqType,
+            msg: payload
+          }));
+        } catch (e) {}
+      }
+      var xhr = new XMLHttpRequest();
+      xhr.open(${safeMethod}, url, true);
+      ${req.method === 'POST' ? 'xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");' : ''}
+      xhr.timeout = timeout;
+      xhr.responseType = 'text';
+      xhr.onload = function () {
+        if (xhr.status === 200) {
+          postReply({
+            hash: hash,
+            url: url,
+            timeout: timeout,
+            code: 200,
+            result: xhr.responseText || ''
+          });
+        } else {
+          postReply({
+            hash: hash,
+            url: url,
+            timeout: timeout,
+            code: xhr.status || 601,
+            result: String(xhr.status || 'httpError')
+          });
+        }
+      };
+      xhr.ontimeout = function () {
+        postReply({
+          hash: hash,
+          url: url,
+          timeout: timeout,
+          code: 600,
+          result: 'timeoutError'
+        });
+      };
+      xhr.onerror = function () {
+        postReply({
+          hash: hash,
+          url: url,
+          timeout: timeout,
+          code: 601,
+          result: 'unknownError'
+        });
+      };
+      xhr.onabort = function () {
+        postReply({
+          hash: hash,
+          url: url,
+          timeout: timeout,
+          code: 601,
+          result: 'abortedError'
+        });
+      };
+      xhr.send(${safePayload});
+    })();
+    true;
+  `;
+}
 
 const MainWebView: React.FC = () => {
-  const {webViewUrl} = useSnapshot(appStore)
-  const webViewRef = createRef<WebView>();
-  useEffect(() => {
-    const unsubscribe = subscribe(appStore.webViewRequest, () => {
-      console.log('222' + JSON.stringify(appStore.webViewRequest))
-      const tmp = JSON.parse(JSON.stringify(appStore.webViewRequest))
-      for (let hash in tmp) {
-        delete appStore.webViewRequest[hash]
-      }
-      for (let hash in tmp) {
-        console.log('111' + JSON.stringify(tmp[hash]))
-        if (webViewRef.current) {
-          const script = `
-            function getRes${hash}(){
-              var url = '${tmp[hash].url}';
-              var timeout = ${tmp[hash].timeout};
-              var xhr = new XMLHttpRequest();
-              xhr.open('${tmp[hash].method}', url, true);
-              ${(() => {
-                if(tmp[hash].type === 'pic'){
-                  return 'xhr.setRequestHeader("Cache-Control", "max-age=3600");'
-                }else {
-                  return ''
-                }
-              })()}
-              ${(() => {
-                if(tmp[hash].method === 'POST'){
-                  return 'xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");'
-                }else {
-                  return ''
-                }
-              })()}
-              xhr.timeout = timeout;
-              xhr.responseType = 'blob';
-              xhr.onload = function () {
-                if (xhr.status === 200){
-                  var reader = new FileReader();
-                  reader.onloadend = function () {
-                    var result = reader.result;
-                    ${(() => {
-                      switch (tmp[hash].type) {
-                        case 'pic': {
-                          return `
-                            var img = new Image();
-                            img.onload = function() {
-                              var width = this.naturalWidth;
-                              var height = this.naturalHeight;
-                              ReactNativeWebView.postMessage(JSON.stringify({
-                                'msgType': '${tmp[hash].type}',
-                                'msg': {
-                                  'hash': '${hash}',
-                                  'url': '${tmp[hash].url}',
-                                  'timeout': ${tmp[hash].timeout},
-                                  'code': 200,
-                                  'result': result,
-                                  'width': width,
-                                  'height': height
-                                }
-                              }));
-                            };
-                            img.src = result;
-                          `
-                        }
-                        case 'doc': {
-                          return `
-                            ReactNativeWebView.postMessage(JSON.stringify({
-                              'msgType': '${tmp[hash].type}',
-                              'msg': {
-                                'hash': '${hash}',
-                                'url': '${tmp[hash].url}',
-                                'timeout': ${tmp[hash].timeout},
-                                'code': 200,
-                                'result': result
-                              }
-                            }));
-                          `
-                        }
-                        default: {
-                          return `
-                            ReactNativeWebView.postMessage(JSON.stringify({
-                              'msgType': '${tmp[hash].type}',
-                              'msg': {
-                                'hash': '${hash}',
-                                'url': '${tmp[hash].url}',
-                                'timeout': ${tmp[hash].timeout},
-                                'code': 200,
-                                'result': result
-                              }
-                            }));
-                          `
-                        }
-                      }
-                    })()}
-                  };
-                  reader.readAs${(() => {
-                    switch (tmp[hash].type) {
-                      case 'pic': {
-                        return 'DataURL'
-                      }
-                      case 'doc': {
-                        return 'Text'
-                      }
-                      default: {
-                        return 'Text'
-                      }
-                    }
-                  })()}(xhr.response);
-                } else{
-                  ReactNativeWebView.postMessage(JSON.stringify({
-                    'msgType': '${tmp[hash].type}',
-                    'msg': {
-                      'hash': '${hash}',
-                      'url': '${tmp[hash].url}',
-                      'timeout': ${tmp[hash].timeout},
-                      'code': xhr.status,
-                      'result': String(xhr.status)
-                    }
-                  }));
-                }
-              };
-              xhr.ontimeout = function () {
-                ReactNativeWebView.postMessage(JSON.stringify({
-                  'msgType': '${tmp[hash].type}',
-                  'msg': {
-                    'hash': '${hash}',
-                    'url': '${tmp[hash].url}',
-                    'timeout': ${tmp[hash].timeout},
-                    'code': 600, //timeout
-                    'result': 'timeoutError'
-                  }
-                }));
-              };
-              xhr.onerror = function () {
-                ReactNativeWebView.postMessage(JSON.stringify({
-                  'msgType': '${tmp[hash].type}',
-                  'msg': {
-                    'hash': '${hash}',
-                    'url': '${tmp[hash].url}',
-                    'timeout': ${tmp[hash].timeout},
-                    'code': 601, //unknown
-                    'result': 'unknownError'
-                  }
-                }));
-              };
-              xhr.send(${tmp[hash].payload ? JSON.stringify(tmp[hash].payload) : ''});
-            }
-            getRes${hash}();
-            true;
-          `
-          webViewRef.current.injectJavaScript(script);
-          delete tmp[hash]
-        } else {
+  const { webViewUrl } = useSnapshot(appStore);
+  const webViewRef = useRef<WebView>(null);
+  const isDrainingRef = useRef(false);
 
+  const drainRequests = () => {
+    if (isDrainingRef.current || !webViewRef.current) {
+      return;
+    }
+    isDrainingRef.current = true;
+    try {
+      while (webViewRef.current) {
+        const hashes = Object.keys(appStore.webViewRequest);
+        if (hashes.length === 0) {
+          break;
+        }
+        const batch: Array<[string, any]> = [];
+        for (const hash of hashes) {
+          const req = appStore.webViewRequest[hash];
+          if (req) {
+            batch.push([hash, { ...req }]);
+          }
+          delete appStore.webViewRequest[hash];
+        }
+        for (const [hash, req] of batch) {
+          const script = buildRequestScript(hash, req);
+          webViewRef.current?.injectJavaScript(script);
         }
       }
-    })
-    return unsubscribe
-  }, [appStore.webViewRequest, webViewRef]);
-  console.log('rerender')
-  const onNavigationStateChange = (navigationState: WebViewNavigation) => {
-    const {loading, url} = navigationState
-    if (loading === false) {
-      if (webViewRef.current) {
-        webViewRef.current.injectJavaScript(`
-          window.scrollTo(0, 0);
-          try{
-            ReactNativeWebView.postMessage(JSON.stringify({'msgType': 'formHash','msg':document.getElementsByName('formhash')[0].value}))
-          }catch(e){}
-          ReactNativeWebView.postMessage(JSON.stringify({
-            'msgType': 'newUrl',
-            'msg': window.location.href
-          }));
-          var metaTags = document.getElementsByTagName('meta');
-          var robotFlag = 'noRobots'
-          for (var i = 0; i < metaTags.length; i++) {
-            if (metaTags[i].getAttribute('name') !== null) {
-              if(metaTags[i].getAttribute('name') === 'robots'){
-                robotFlag = 'robots';
-                break;
-              }
-            }
-          }
-          ReactNativeWebView.postMessage(JSON.stringify({
-            'msgType': 'robotFlag',
-            'msg': robotFlag
-          }));
-          true;
-        `);
-      }
+    } finally {
+      isDrainingRef.current = false;
     }
   };
+
+  useEffect(() => {
+    drainRequests();
+    const unsubscribe = subscribe(appStore.webViewRequest, () => {
+      drainRequests();
+    });
+    return unsubscribe;
+  }, []);
+
+  const onNavigationStateChange = (navigationState: WebViewNavigation) => {
+    const { loading } = navigationState;
+    if (loading === false && webViewRef.current) {
+      webViewRef.current.injectJavaScript(`
+        window.scrollTo(0, 0);
+        try {
+          ReactNativeWebView.postMessage(JSON.stringify({'msgType': 'formHash', 'msg': document.getElementsByName('formhash')[0].value}));
+        } catch(e) {}
+        ReactNativeWebView.postMessage(JSON.stringify({
+          'msgType': 'newUrl',
+          'msg': window.location.href
+        }));
+        var metaTags = document.getElementsByTagName('meta');
+        var robotFlag = 'noRobots';
+        for (var i = 0; i < metaTags.length; i++) {
+          if (metaTags[i].getAttribute('name') === 'robots') {
+            robotFlag = 'robots';
+            break;
+          }
+        }
+        ReactNativeWebView.postMessage(JSON.stringify({
+          'msgType': 'robotFlag',
+          'msg': robotFlag
+        }));
+        true;
+      `);
+    }
+  };
+
   const onMessage = (event: NativeSyntheticEvent<WebViewMessage>) => {
-    const {data} = event.nativeEvent;
-    const dataDecoded: WebViewPostMessage = JSON.parse(data);
+    const { data } = event.nativeEvent;
+    let dataDecoded: WebViewPostMessage;
+    try {
+      dataDecoded = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!dataDecoded || typeof dataDecoded !== 'object') {
+      return;
+    }
+
     switch (dataDecoded.msgType) {
       case 'newUrl': {
-        console.log(dataDecoded)
-        break
+        break;
       }
       case 'robotFlag': {
-        console.log(dataDecoded)
         if (dataDecoded.msg === 'robots') {
           if (appStore.webViewMode !== 'login') {
-            appStore.webViewShow = true
-            appStore.webViewMode = 'challenge'
+            appStore.webViewShow = true;
+            appStore.webViewMode = 'challenge';
           }
         } else if (dataDecoded.msg === 'noRobots' && appStore.webViewMode === 'challenge') {
-          appStore.webViewMode = 'common'
-          appStore.webViewShow = false
+          appStore.webViewMode = 'common';
+          appStore.webViewShow = false;
         }
         if (dataDecoded.msg === 'noRobots') {
-          appStore.webViewReady = true
+          appStore.webViewReady = true;
+          drainRequests();
         }
-        break
+        break;
       }
       case 'doc': {
-        console.log(dataDecoded.msgType)
-        if (dataDecoded.msg.result.startsWith('<script')) {
-          getSignedUrl(dataDecoded.msg.result, dataDecoded.msg.hash, dataDecoded.msg.url, dataDecoded.msg.timeout)
-        } else {
-          appStore.webViewResult[dataDecoded.msg.hash] = dataDecoded.msg
+        const msg = dataDecoded.msg;
+        if (
+          msg &&
+          msg.code === 200 &&
+          typeof msg.result === 'string' &&
+          msg.result.startsWith('<script')
+        ) {
+          getSignedUrl(msg.result, msg.hash, msg.url, msg.timeout);
+        } else if (msg) {
+          resolveWebViewResponse(msg);
         }
-        break
+        break;
       }
       case 'pic': {
-        console.log(dataDecoded.msgType)
-        appStore.webViewResult[dataDecoded.msg.hash] = dataDecoded.msg
-        break
+        if (dataDecoded.msg) {
+          resolveWebViewResponse(dataDecoded.msg);
+        }
+        break;
       }
       case 'formHash': {
-        appStore.formHash = dataDecoded.msg
-        break
+        appStore.formHash = dataDecoded.msg;
+        break;
       }
       default: {
-        console.log(dataDecoded)
+        break;
       }
     }
   };
-  type WebViewPostMessage = {
-    msgType: string;
-    msg: any;
-  };
-  return <WebView
-    ref={webViewRef}
-    onError={(error) => {
-      console.log("error", error.nativeEvent.description);
-    }}
-    source={{uri: webViewUrl}}
-    onNavigationStateChange={onNavigationStateChange}
-    onMessage={onMessage}
-  />
-}
+
+  return (
+    <WebView
+      ref={webViewRef}
+      onError={(error) => {
+        console.log("error", error.nativeEvent.description);
+      }}
+      source={{ uri: webViewUrl }}
+      onNavigationStateChange={onNavigationStateChange}
+      onMessage={onMessage}
+    />
+  );
+};
+
 export default React.memo(MainWebView);

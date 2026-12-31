@@ -1,4 +1,5 @@
 import React from 'react';
+import { Platform } from 'react-native';
 import {createStackNavigator} from '@react-navigation/stack';
 import {useSnapshot} from 'valtio/react';
 import MangaDetailScreen from '../screens/MangaDetailScreen';
@@ -23,7 +24,16 @@ function MangaStackScreens() {
   const theme = getThemeById(config.themeId);
 
   return (
-    <Stack.Navigator initialRouteName="HomeScreen" screenOptions={{headerShown: false}}>
+    <Stack.Navigator
+      initialRouteName="HomeScreen"
+      screenOptions={{
+        headerShown: false,
+        cardStyle:
+          Platform.OS === 'web'
+            ? {flex: 1, height: '100%', minHeight: 0, overflow: 'hidden'}
+            : undefined,
+      }}
+    >
       <Stack.Screen
         name="HomeScreen"
         component={HomeScreen}
@@ -46,7 +56,10 @@ function MangaStackScreens() {
         component={CommentScreen}
         options={{
           headerShown: true,
-          headerStyle: {backgroundColor: theme.colors.primary, height: px2dp(80)},
+          headerStyle: {
+            backgroundColor: theme.colors.primary,
+            height: Platform.OS === 'web' ? 52 : px2dp(80),
+          },
           headerStatusBarHeight: 0,
           headerTintColor: theme.colors.primaryText,
           headerTitleStyle: {fontWeight: 'normal'},

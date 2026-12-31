@@ -2,10 +2,12 @@ import React, {createRef, useEffect, useMemo, useRef, useState} from 'react';
 import {
   ActivityIndicator,
   Keyboard,
+  Platform,
   ScrollView,
   StyleSheet,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import {useSnapshot} from 'valtio/react';
@@ -24,7 +26,7 @@ import {Image} from 'expo-image';
 import MyModal from '../components/MyModal';
 import Toast from 'react-native-root-toast';
 import CommentsWebview from '../components/CommentsWebview';
-import {HEIGHT, STATUS_BAR_HEIGHT} from '../constants/Dimensions';
+import {STATUS_BAR_HEIGHT} from '../constants/Dimensions';
 import {getMobileThreadUrl} from '../constants/urls';
 import {HEART_ICON, INTERNET_ICON, SEARCH_ICON} from '../constants/images';
 import {appStore} from '../store/appStore';
@@ -43,6 +45,9 @@ const MangaDetailScreen: React.FC<{route: any; navigation: any}> = ({route, navi
   const {config, favorites} = useSnapshot(appStore);
   const theme = getThemeById(config.themeId);
   const isFavorited = favorites.some((item) => item.id === String(id));
+  const {width: windowWidth, height: windowHeight} = useWindowDimensions();
+  const isWeb = Platform.OS === 'web';
+  const isWideDesktop = isWeb || windowWidth >= 768;
 
   useEffect(() => {
     getThreadsImageListByWebView(id, author).then((res) => {
@@ -169,13 +174,21 @@ const MangaDetailScreen: React.FC<{route: any; navigation: any}> = ({route, navi
           ratingScoreTextInputRef.current?.blur();
           ratingReasonTextInputRef.current?.blur();
         } catch (e) {}
-        Keyboard.removeAllListeners('keyboardDidHide');
+        try {
+          if (typeof Keyboard.removeAllListeners === 'function') {
+            Keyboard.removeAllListeners('keyboardDidHide');
+          }
+        } catch (e) {}
       }
     });
   };
 
   const onBlur = () => {
-    Keyboard.removeAllListeners('keyboardDidHide');
+    try {
+      if (typeof Keyboard.removeAllListeners === 'function') {
+        Keyboard.removeAllListeners('keyboardDidHide');
+      }
+    } catch (e) {}
   };
 
   const [ratingScoreTextInputValue, setRatingScoreTextInputValue] = useState('5');
@@ -197,8 +210,10 @@ const MangaDetailScreen: React.FC<{route: any; navigation: any}> = ({route, navi
     setNativeHeight(height);
   };
   const webviewHeight = useMemo(() => {
-    return nativeHeight === 0 ? 0 : HEIGHT - STATUS_BAR_HEIGHT - nativeHeight;
-  }, [nativeHeight]);
+    if (nativeHeight === 0) return 0;
+    const safeStatusBar = Number.isFinite(STATUS_BAR_HEIGHT) ? STATUS_BAR_HEIGHT : 0;
+    return Math.max(isWeb ? 380 : 240, windowHeight - safeStatusBar - nativeHeight);
+  }, [nativeHeight, windowHeight, isWeb]);
 
   return (
     <ScrollView
@@ -280,31 +295,77 @@ const MangaDetailScreen: React.FC<{route: any; navigation: any}> = ({route, navi
           </>
         )}
       </MyModal>
-      {loaded && (
-        <>
+      {loaded ? (
+        <View style={isWideDesktop ? styles.desktopWrapper : undefined}>
           <View onLayout={handleNativeLayout}>
-            <View style={[styles.head, {backgroundColor: theme.colors.surface}]}>
+            {isWeb ? (
+              <View
+                style={[
+                  styles.desktopTopBar,
+                  {backgroundColor: theme.colors.surfaceAlt, borderBottomColor: theme.colors.divider},
+                ]}
+              >
+                <TouchableOpacity
+                  onPress={() => navigation.goBack()}
+                  style={[
+                    styles.desktopBackBtn,
+                    {backgroundColor: theme.colors.card, borderColor: theme.colors.border},
+                  ]}
+                >
+                  <MyText style={{fontSize: 13, fontWeight: '600', color: theme.colors.text}}>
+                    ← 返回
+                  </MyText>
+                </TouchableOpacity>
+                <MyText
+                  numberOfLines={1}
+                  style={{fontSize: 15, fontWeight: '700', color: theme.colors.text, flex: 1}}
+                >
+                  {title}
+                </MyText>
+              </View>
+            ) : null}
+            <View
+              style={[
+                styles.head,
+                isWideDesktop ? styles.headDesktop : null,
+                {backgroundColor: theme.colors.surface},
+              ]}
+            >
               <MangaCoverImage
                 id={id}
                 author={author}
-                width={px2dp(255)}
-                height={px2dp(360)}
+                width={isWideDesktop ? 176 : px2dp(255)}
+                height={isWideDesktop ? 248 : px2dp(360)}
                 visible={true}
               />
-              <View style={[styles.container, styles.description]}>
+              <View
+                style={[
+                  styles.container,
+                  styles.description,
+                  isWideDesktop ? styles.descriptionDesktop : null,
+                ]}
+              >
                 <MyText style={[styles.title, {color: theme.colors.text}]}>{title}</MyText>
                 <View style={styles.infos}>
-                  <MyText style={{color: theme.colors.textSecondary}}>{authorName}</MyText>
-                  <View style={{flexDirection: 'row', justifyContent: 'space-between'}}>
-                    <MyText style={{color: theme.colors.textSecondary}}>{date}</MyText>
-                    <MyText style={{color: theme.colors.textSecondary}}>
-                      共{imageList.length}页
+                  <MyText style={{color: theme.colors.textSecondary, fontSize: 14}}>
+                    作者：{authorName}
+                  </MyText>
+                  <View style={{flexDirection: 'row', justifyContent: 'space-between', marginTop: 6}}>
+                    <MyText style={{color: theme.colors.textSecondary, fontSize: 13}}>{date}</MyText>
+                    <MyText style={{color: theme.colors.primary, fontSize: 13, fontWeight: '600'}}>
+                      共 {imageList.length} 页
                     </MyText>
                   </View>
                 </View>
               </View>
             </View>
-            <View style={[styles.downloadReadBtns, {backgroundColor: theme.colors.surface}]}>
+            <View
+              style={[
+                styles.downloadReadBtns,
+                isWideDesktop ? styles.downloadReadBtnsDesktop : null,
+                {backgroundColor: theme.colors.surface, borderColor: theme.colors.border},
+              ]}
+            >
               <TouchableOpacity
                 onPress={() => {
                   navigation.navigate('MangaReader', {imageList: imageList, id});
@@ -312,7 +373,7 @@ const MangaDetailScreen: React.FC<{route: any; navigation: any}> = ({route, navi
                 style={styles.container}
               >
                 <View style={styles.downloadReadBtn}>
-                  <MyText style={{color: theme.colors.text, fontWeight: '600'}}>阅读</MyText>
+                  <MyText style={{color: theme.colors.primary, fontWeight: '700'}}>开始阅读</MyText>
                 </View>
               </TouchableOpacity>
               <View style={[styles.verticalLine, {backgroundColor: theme.colors.divider}]} />
@@ -349,7 +410,7 @@ const MangaDetailScreen: React.FC<{route: any; navigation: any}> = ({route, navi
                   <Image
                     source={item.icon}
                     tintColor={theme.colors.text}
-                    style={styles.featureIcon}
+                    style={isWideDesktop ? styles.featureIconDesktop : styles.featureIcon}
                   />
                   <MyText style={[styles.featureDescription, {color: theme.colors.text}]}>
                     {item.title}
@@ -360,7 +421,14 @@ const MangaDetailScreen: React.FC<{route: any; navigation: any}> = ({route, navi
             <View style={[styles.horizonLine, {backgroundColor: theme.colors.divider}]} />
           </View>
           <CommentsWebview webviewHeight={webviewHeight} tid={id} />
-        </>
+        </View>
+      ) : (
+        <View style={styles.loadingBox}>
+          <ActivityIndicator size="large" color={theme.colors.primary} />
+          <MyText style={{marginTop: 12, color: theme.colors.textSecondary}}>
+            正在加载漫画详情...
+          </MyText>
+        </View>
       )}
     </ScrollView>
   );
@@ -369,6 +437,30 @@ const MangaDetailScreen: React.FC<{route: any; navigation: any}> = ({route, navi
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+  },
+  desktopWrapper: {
+    width: '100%',
+    maxWidth: 960,
+    alignSelf: 'center',
+  },
+  desktopTopBar: {
+    height: 52,
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderBottomWidth: 1,
+  },
+  desktopBackBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  loadingBox: {
+    paddingVertical: 80,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   head: {
     paddingLeft: px2dp(20),
@@ -379,13 +471,25 @@ const styles = StyleSheet.create({
     height: px2dp(400),
     marginBottom: px2dp(20),
   },
+  headDesktop: {
+    height: 'auto',
+    padding: 20,
+    borderRadius: 12,
+    marginTop: 16,
+    marginHorizontal: 16,
+  },
   description: {
     flexDirection: 'column',
     marginLeft: px2dp(10),
     justifyContent: 'space-between',
   },
+  descriptionDesktop: {
+    marginLeft: 20,
+    paddingVertical: 4,
+  },
   title: {
     fontSize: 20,
+    fontWeight: '700',
   },
   infos: {
     flexDirection: 'column',
@@ -408,22 +512,29 @@ const styles = StyleSheet.create({
     shadowOpacity: 1,
     elevation: 5,
   },
+  downloadReadBtnsDesktop: {
+    marginHorizontal: 16,
+    marginBottom: 16,
+    height: 48,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
   downloadReadBtn: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
   },
   verticalLine: {
-    width: px2dp(2),
-    height: '80%',
+    width: StyleSheet.hairlineWidth,
+    height: '70%',
   },
   horizonLine: {
-    marginLeft: px2dp(20),
-    marginRight: px2dp(20),
-    height: px2dp(2),
+    marginLeft: 16,
+    marginRight: 16,
+    height: StyleSheet.hairlineWidth,
   },
   features: {
-    paddingVertical: px2dp(10),
+    paddingVertical: 12,
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -435,6 +546,11 @@ const styles = StyleSheet.create({
   featureIcon: {
     height: px2dp(70),
     width: px2dp(70),
+  },
+  featureIconDesktop: {
+    height: 32,
+    width: 32,
+    marginBottom: 4,
   },
   featureDescription: {},
   ratingTitle: {

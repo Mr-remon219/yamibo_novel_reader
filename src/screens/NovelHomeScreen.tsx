@@ -3,11 +3,13 @@ import {
   ActivityIndicator,
   FlatList,
   Keyboard,
+  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { DrawerActions, StackActions, useNavigation } from '@react-navigation/native';
@@ -55,6 +57,9 @@ const NovelHomeScreen: React.FC = () => {
   const theme = getThemeById(snap.config.themeId);
   const { colors } = theme;
   const scriptConversion = resolveScriptConversionMode(snap.config.scriptConversion);
+  const { width: windowWidth } = useWindowDimensions();
+  const isWeb = Platform.OS === 'web';
+  const numColumns = windowWidth >= 1180 ? 3 : windowWidth >= 720 ? 2 : 1;
 
   const [selectedFid, setSelectedFid] = useState<NovelForumId>('55');
   const [sort, setSort] = useState<NovelForumSort>('lastpost');
@@ -495,12 +500,14 @@ const NovelHomeScreen: React.FC = () => {
             { backgroundColor: colors.surfaceAlt, borderBottomColor: colors.divider },
           ]}
         >
-          <TouchableOpacity
-            onPress={handleOpenDrawer}
-            style={[styles.iconBtn, { borderColor: colors.border, backgroundColor: colors.card }]}
-          >
-            <MyText style={{ fontSize: 18, color: colors.text }}>☰</MyText>
-          </TouchableOpacity>
+          {!isWeb ? (
+            <TouchableOpacity
+              onPress={handleOpenDrawer}
+              style={[styles.iconBtn, { borderColor: colors.border, backgroundColor: colors.card }]}
+            >
+              <MyText style={{ fontSize: 18, color: colors.text }}>☰</MyText>
+            </TouchableOpacity>
+          ) : null}
           <MyText style={[styles.headerTitle, { color: colors.text }]}>百合会 · 轻小说</MyText>
           <TouchableOpacity
             onPress={handleOpenFavorites}
@@ -548,16 +555,19 @@ const NovelHomeScreen: React.FC = () => {
           { backgroundColor: colors.surfaceAlt, borderBottomColor: colors.divider },
         ]}
       >
-        <TouchableOpacity
-          onPress={handleOpenDrawer}
-          style={[styles.iconBtn, { borderColor: colors.border, backgroundColor: colors.card }]}
-        >
-          <MyText style={{ fontSize: 18, color: colors.text }}>☰</MyText>
-        </TouchableOpacity>
+        {!isWeb ? (
+          <TouchableOpacity
+            onPress={handleOpenDrawer}
+            style={[styles.iconBtn, { borderColor: colors.border, backgroundColor: colors.card }]}
+          >
+            <MyText style={{ fontSize: 18, color: colors.text }}>☰</MyText>
+          </TouchableOpacity>
+        ) : null}
 
         <View
           style={[
             styles.searchBox,
+            isWeb ? styles.searchBoxDesktop : null,
             { backgroundColor: colors.card, borderColor: colors.border },
           ]}
         >
@@ -900,20 +910,25 @@ const NovelHomeScreen: React.FC = () => {
         </View>
       ) : (
         <FlatList
+          key={`novel-grid-${numColumns}`}
           ref={listRef}
           data={displayedData}
+          numColumns={numColumns}
+          columnWrapperStyle={numColumns > 1 ? styles.gridRow : undefined}
           keyExtractor={(item) => item.id}
           removeClippedSubviews={false}
           extraData={listExtraData}
           renderItem={({ item }) => (
-            <NovelThreadCard
-              thread={item}
-              isFavorited={favoriteIds.has(item.id)}
-              progress={snap.novelReadProgress[item.id]}
-              showSectionBadge={mode === 'search'}
-              onPress={handlePressThread}
-              onToggleFavorite={handleToggleFavorite}
-            />
+            <View style={numColumns > 1 ? { width: `${100 / numColumns}%` } : undefined}>
+              <NovelThreadCard
+                thread={item}
+                isFavorited={favoriteIds.has(item.id)}
+                progress={snap.novelReadProgress[item.id]}
+                showSectionBadge={mode === 'search'}
+                onPress={handlePressThread}
+                onToggleFavorite={handleToggleFavorite}
+              />
+            </View>
           )}
           contentContainerStyle={
             displayedData.length === 0 ? styles.emptyContainer : styles.listContent
@@ -992,6 +1007,13 @@ const styles = StyleSheet.create({
     paddingLeft: 10,
     paddingRight: 4,
     gap: 4,
+  },
+  searchBoxDesktop: {
+    maxWidth: 640,
+  },
+  gridRow: {
+    paddingHorizontal: 4,
+    alignItems: 'stretch',
   },
   searchInput: {
     flex: 1,

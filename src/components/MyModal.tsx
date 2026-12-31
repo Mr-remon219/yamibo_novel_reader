@@ -1,5 +1,5 @@
 import React from 'react';
-import {Modal, View, TouchableOpacity, StyleSheet} from 'react-native';
+import { Modal, Platform, StyleSheet, TouchableOpacity, View } from 'react-native';
 import {useSnapshot} from 'valtio/react';
 import {px2dp} from '../utils';
 import {appStore} from '../store/appStore';
@@ -70,23 +70,26 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0, 0, 0, 0.5)',
     justifyContent: 'center',
     alignItems: 'center',
+    padding: 20,
   },
   modalContainer: {
-    width: px2dp(620),
-    padding: px2dp(28),
-    borderRadius: px2dp(16),
+    width: '92%',
+    maxWidth: Platform.OS === 'web' ? 540 : Math.min(px2dp(620), 420),
+    padding: Platform.OS === 'web' ? 20 : px2dp(28),
+    borderRadius: Platform.OS === 'web' ? 14 : px2dp(16),
     borderWidth: 1,
   },
   modalButtons: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginTop: px2dp(16),
+    justifyContent: 'flex-end',
+    gap: 12,
+    marginTop: Platform.OS === 'web' ? 16 : px2dp(16),
   },
   modalBtn: {
     fontWeight: 'bold',
     fontSize: 15,
-    paddingHorizontal: px2dp(12),
-    paddingVertical: px2dp(6),
+    paddingHorizontal: Platform.OS === 'web' ? 12 : px2dp(12),
+    paddingVertical: Platform.OS === 'web' ? 6 : px2dp(6),
   },
 });
 

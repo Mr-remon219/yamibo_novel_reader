@@ -117,6 +117,7 @@ export interface ParsedNovelThreadPage {
 
 export type NovelReadMode = 'scroll' | 'paged';
 export type ScriptConversionMode = 'off' | 't2s' | 's2t';
+export type MangaFitMode = 'width' | 'height' | 'original';
 
 export interface NovelReaderConfig {
   fontSize: number;          // 14..28, default 18
@@ -126,6 +127,10 @@ export interface NovelReaderConfig {
   firstLineIndent: boolean;  // default true
   readMode: NovelReadMode;   // default 'scroll'
   authorOnly: boolean;       // default true
+  desktopMaxWidth?: number;      // 560..1040, default 760
+  desktopTwoPage?: boolean;      // default false
+  mangaFitMode?: MangaFitMode;   // default 'width'
+  mangaDoublePage?: boolean;     // default false
 }
 
 export interface NovelReadProgressEntry {

@@ -12,7 +12,6 @@ import {
 import {DEFAULT_THEME_ID, resolveThemeId} from "../constants/themes";
 import {DEFAULT_SCRIPT_CONVERSION, resolveScriptConversionMode} from "../utils/chineseConverter";
 import {normalizeFavoriteMetadata, sanitizePoisonedFavoriteAuthors} from "../utils/favoriteService";
-import {storageReadProgress} from "../utils";
 
 export const DEFAULT_NOVEL_READER_CONFIG: NovelReaderConfig = {
   fontSize: 18,

@@ -1,14 +1,19 @@
 {
   "name": "yamibo_novel_reader",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "main": "node_modules/expo/AppEntry.js",
   "scripts": {
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
-    "test": "node --import ./tests/register-ts.mjs --test tests/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "web:export": "expo export --platform web --output-dir web-dist",
+    "desktop:build:electron": "node scripts/build-desktop-win.mjs --electron-only",
+    "desktop:dev": "npm run desktop:build:electron && electron dist-electron/main.js",
+    "desktop:package:win": "npm run web:export && node scripts/build-desktop-win.mjs",
+    "typecheck": "tsc --noEmit",
+    "typecheck:electron": "tsc -p tsconfig.electron.json --noEmit",
+    "test": "node --import ./tests/register-ts.mjs --test tests/*.test.ts"
   },
   "dependencies": {
     "@react-native-community/hooks": "^3.0.0",
@@ -45,7 +50,11 @@
     "valtio": "^1.13.1"
   },
   "devDependencies": {
-    "@babel/core": "^7.20.0"
+    "@babel/core": "^7.20.0",
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.8.3",
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.1"
   },
   "private": true
 }

@@ -1,7 +1,14 @@
-import React, {useEffect, useState} from 'react';
-import {ScrollView, StyleSheet, TouchableOpacity, View} from 'react-native';
-import {useSnapshot} from 'valtio/react';
-import {appStore} from '../store/appStore';
+import React, { useEffect, useState } from 'react';
+import {
+  Platform,
+  ScrollView,
+  StyleSheet,
+  TouchableOpacity,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import { useSnapshot } from 'valtio/react';
+import { appStore } from '../store/appStore';
 import {
   clearCache,
   getSettingReadDirection,
@@ -17,7 +24,8 @@ import {
   getScriptConversionLabel,
   resolveScriptConversionMode,
 } from '../utils/chineseConverter';
-import CookieManager from '@react-native-cookies/cookies';
+import CookieManager from '../platform/cookies';
+import { getDesktopBridge } from '../platform/desktopBridge';
 import {MMKVStorage} from '../store/MKKVStorage';
 import MyText from '../components/MyText';
 import {Image} from 'expo-image';
@@ -149,6 +157,8 @@ const ThemePickerModal: React.FC<{
   onClose: () => void;
 }> = ({visible, activeTheme, onClose}) => {
   const [modeTab, setModeTab] = useState<'light' | 'dark'>(activeTheme.isDark ? 'dark' : 'light');
+  const {height: windowHeight} = useWindowDimensions();
+  const isWeb = Platform.OS === 'web';
 
   useEffect(() => {
     if (visible) {
@@ -304,7 +314,10 @@ const ThemePickerModal: React.FC<{
         </TouchableOpacity>
       </View>
       <ScrollView
-        style={themePickerStyles.list}
+        style={[
+          themePickerStyles.list,
+          {maxHeight: isWeb ? Math.min(windowHeight * 0.55, 420) : px2dp(820)},
+        ]}
         contentContainerStyle={themePickerStyles.listContent}
         showsVerticalScrollIndicator={false}
       >
@@ -314,54 +327,56 @@ const ThemePickerModal: React.FC<{
   );
 };
 
+const isWebScale = Platform.OS === 'web';
+
 const themePickerStyles = StyleSheet.create({
   title: {
     fontSize: 18,
     fontWeight: '600',
-    marginBottom: px2dp(14),
+    marginBottom: isWebScale ? 12 : px2dp(14),
   },
   tabBar: {
     flexDirection: 'row',
-    borderRadius: px2dp(12),
+    borderRadius: isWebScale ? 10 : px2dp(12),
     borderWidth: 1,
-    padding: px2dp(4),
-    marginBottom: px2dp(14),
+    padding: 4,
+    marginBottom: 12,
   },
   tabBtn: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: px2dp(10),
-    borderRadius: px2dp(9),
+    paddingVertical: isWebScale ? 8 : px2dp(10),
+    borderRadius: 8,
   },
   tabText: {
     fontSize: 13,
     fontWeight: '700',
   },
   list: {
-    maxHeight: px2dp(820),
+    maxHeight: 420,
   },
   listContent: {
-    paddingBottom: px2dp(4),
+    paddingBottom: 4,
   },
   itemCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: px2dp(18),
-    borderRadius: px2dp(12),
-    marginBottom: px2dp(14),
+    padding: isWebScale ? 12 : px2dp(18),
+    borderRadius: 10,
+    marginBottom: 10,
   },
   swatchRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginRight: px2dp(16),
+    marginRight: 12,
   },
   swatch: {
-    width: px2dp(26),
-    height: px2dp(26),
-    borderRadius: px2dp(13),
+    width: isWebScale ? 16 : px2dp(26),
+    height: isWebScale ? 16 : px2dp(26),
+    borderRadius: isWebScale ? 8 : px2dp(13),
     borderWidth: 1,
-    marginRight: px2dp(4),
+    marginRight: 3,
   },
   itemInfo: {
     flex: 1,
@@ -373,25 +388,25 @@ const themePickerStyles = StyleSheet.create({
   itemName: {
     fontSize: 15,
     fontWeight: '600',
-    marginRight: px2dp(10),
+    marginRight: 8,
   },
   modeBadge: {
-    paddingHorizontal: px2dp(10),
-    paddingVertical: px2dp(2),
-    borderRadius: px2dp(8),
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
   },
   itemSub: {
     fontSize: 12,
-    marginTop: px2dp(4),
+    marginTop: 3,
   },
   checkArea: {
-    width: px2dp(44),
+    width: 32,
     alignItems: 'flex-end',
   },
   checkCircle: {
-    width: px2dp(38),
-    height: px2dp(38),
-    borderRadius: px2dp(19),
+    width: 24,
+    height: 24,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -401,15 +416,27 @@ const SettingScreen: React.FC<{navigation: any}> = ({navigation}) => {
   const {config} = useSnapshot(appStore);
   const theme = getThemeById(config.themeId);
   const scriptConversion = resolveScriptConversionMode(config.scriptConversion);
+  const desktopBridge = getDesktopBridge();
+  const isWeb = Platform.OS === 'web';
 
   const [selectorVisible, setSelectorVisible] = useState<boolean>(false);
   const [themeModalVisible, setThemeModalVisible] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [selectConfirmOperate, setSelectConfirmOperate] = useState<(text: string) => void>(
     () => () => {},
   );
   const [selections, setSelections] = useState<string[]>([]);
   const [selectInitial, setSelectInitial] = useState<string>('');
   const [selectTitle, setSelectTitle] = useState<string>('');
+
+  useEffect(() => {
+    if (desktopBridge) {
+      desktopBridge.windowControls
+        .isFullscreen()
+        .then((val) => setIsFullscreen(val))
+        .catch(() => {});
+    }
+  }, [desktopBridge]);
 
   const openDirectSelector = () => {
     setSelections(Object.values(ENUM_SETTING_DIRECTION));
@@ -477,7 +504,9 @@ const SettingScreen: React.FC<{navigation: any}> = ({navigation}) => {
     },
     {
       description: '清除缓存',
-      info: '清除缓存的图片，图片加载错误时可尝试清除',
+      info: desktopBridge
+        ? '清除桌面本地磁盘图片缓存与页面缓存'
+        : '清除缓存的图片，图片加载错误时可尝试清除',
       operation: clearCache,
     },
     {
@@ -485,11 +514,26 @@ const SettingScreen: React.FC<{navigation: any}> = ({navigation}) => {
       info: getSettingReadDirection(),
       operation: openDirectSelector,
     },
-    {
-      description: '音量键翻页',
-      info: config.volPaging ? '启用' : '关闭',
-      operation: switchVolPaging,
-    },
+    ...(desktopBridge
+      ? [
+          {
+            description: '桌面全屏模式',
+            info: isFullscreen ? '已开启全屏 (按 F11 可切换)' : '窗口模式 (按 F11 可切换)',
+            operation: () => {
+              desktopBridge.windowControls
+                .toggleFullscreen()
+                .then((next) => setIsFullscreen(next))
+                .catch(() => {});
+            },
+          },
+        ]
+      : [
+          {
+            description: '音量键翻页',
+            info: config.volPaging ? '启用' : '关闭',
+            operation: switchVolPaging,
+          },
+        ]),
     {
       description: '更新与支持',
       operation: () => {
@@ -503,38 +547,46 @@ const SettingScreen: React.FC<{navigation: any}> = ({navigation}) => {
       <ScrollView style={[styles.container, {backgroundColor: theme.colors.background}]}>
         <View
           style={{
-            height: px2dp(100),
+            height: isWeb ? 54 : px2dp(100),
             flexDirection: 'row',
             backgroundColor: theme.colors.surfaceAlt,
+            borderBottomWidth: isWeb ? 1 : 0,
+            borderBottomColor: theme.colors.divider,
             alignItems: 'center',
             justifyContent: 'center',
             position: 'relative',
           }}
         >
-          <MyText style={{fontSize: 18, color: theme.colors.text}}>设置</MyText>
-          <TouchableOpacity
-            onPress={navigation.goBack}
-            style={{height: px2dp(60), width: px2dp(60), position: 'absolute', left: px2dp(20)}}
-          >
-            <Image
-              style={{height: px2dp(60), width: px2dp(60)}}
-              tintColor={theme.colors.text}
-              source={{uri: BACK_ICON}}
-            />
-          </TouchableOpacity>
+          <MyText style={{fontSize: 18, fontWeight: isWeb ? '700' : '400', color: theme.colors.text}}>
+            设置
+          </MyText>
+          {!isWeb ? (
+            <TouchableOpacity
+              onPress={navigation.goBack}
+              style={{height: px2dp(60), width: px2dp(60), position: 'absolute', left: px2dp(20)}}
+            >
+              <Image
+                style={{height: px2dp(60), width: px2dp(60)}}
+                tintColor={theme.colors.text}
+                source={{uri: BACK_ICON}}
+              />
+            </TouchableOpacity>
+          ) : null}
           <StatusBar style={theme.statusBarStyle} backgroundColor={theme.colors.surfaceAlt} />
         </View>
-        <OptionsContainer options={settingOptions} />
-        <View style={styles.button}>
-          <TouchableOpacity
-            activeOpacity={0.85}
-            onPress={resetCookies}
-            style={[styles.logoutButton, {backgroundColor: theme.colors.primary}]}
-          >
-            <MyText style={[styles.logoutButtonText, {color: theme.colors.primaryText}]}>
-              退出登录
-            </MyText>
-          </TouchableOpacity>
+        <View style={isWeb ? styles.desktopContent : undefined}>
+          <OptionsContainer options={settingOptions} />
+          <View style={styles.button}>
+            <TouchableOpacity
+              activeOpacity={0.85}
+              onPress={resetCookies}
+              style={[styles.logoutButton, {backgroundColor: theme.colors.primary}]}
+            >
+              <MyText style={[styles.logoutButtonText, {color: theme.colors.primaryText}]}>
+                退出登录
+              </MyText>
+            </TouchableOpacity>
+          </View>
         </View>
       </ScrollView>
       <SelectModal
@@ -562,15 +614,21 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
+  desktopContent: {
+    width: '100%',
+    maxWidth: 820,
+    alignSelf: 'center',
+    paddingVertical: 16,
+  },
   button: {
-    marginTop: px2dp(50),
-    paddingLeft: px2dp(20),
-    paddingRight: px2dp(20),
-    marginBottom: px2dp(40),
+    marginTop: Platform.OS === 'web' ? 28 : px2dp(50),
+    paddingLeft: 20,
+    paddingRight: 20,
+    marginBottom: 40,
   },
   logoutButton: {
-    height: px2dp(76),
-    borderRadius: px2dp(10),
+    height: Platform.OS === 'web' ? 44 : px2dp(76),
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },

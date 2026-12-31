@@ -1,14 +1,16 @@
-import React, {createRef, useState} from 'react';
-import {appStore} from "../store/appStore";
-import {WebView} from "react-native-webview";
-import {NativeSyntheticEvent} from "react-native";
-import {WebViewMessage} from "react-native-webview/lib/WebViewTypes";
+import React, { useMemo, useRef, useState } from 'react';
+import { appStore } from "../store/appStore";
+import { WebView } from "react-native-webview";
+import { NativeSyntheticEvent } from "react-native";
+import { WebViewMessage } from "react-native-webview/lib/WebViewTypes";
 
-const WebViewScriptSandBox: React.FC<{ hash: string }> = ({hash}) => {
-  const [loaded, setLoaded] = useState(false)
-  const webViewRef = createRef<WebView>();
-  const script = appStore.scriptRequest[hash]
-  const html = `
+const WebViewScriptSandBox: React.FC<{ hash: string }> = ({ hash }) => {
+  const [loaded, setLoaded] = useState(false);
+  const webViewRef = useRef<WebView>(null);
+  const script = appStore.scriptRequest[hash] || '';
+
+  const html = useMemo(
+    () => `
     <script>
       (function() {
         let location = {
@@ -28,43 +30,36 @@ const WebViewScriptSandBox: React.FC<{ hash: string }> = ({hash}) => {
         };
         ${script}
         window.ReactNativeWebView.postMessage(location);
-        return
+        return;
       })();
     </script>
-  `;
-  // const onNavigationStateChange = (navigationState: WebViewNavigation) => {
-  //     if(navigationState.url !== 'https://www.baidu.com/'){
-  //         const path = getUrlPathWithQuery(navigationState.url)
-  //         setLoaded(true)
-  //         appStore.scriptResult[hash] = path
-  //         delete appStore.scriptRequest[hash]
-  //     }
-  // }
+  `,
+    [script],
+  );
+
   const onMessage = (event: NativeSyntheticEvent<WebViewMessage>) => {
     if (!loaded) {
-      const {data} = event.nativeEvent;
-      setLoaded(true)
-      appStore.scriptResult[hash] = data
-      delete appStore.scriptRequest[hash]
+      const { data } = event.nativeEvent;
+      setLoaded(true);
+      appStore.scriptResult[hash] = data;
+      delete appStore.scriptRequest[hash];
     }
-  }
-  return (
-    <>
-      {!loaded &&
-        <WebView
-          ref={webViewRef}
-          onError={(error) => {
-            console.log("error", error.nativeEvent);
-          }}
-          // source={{uri: 'https://www.baidu.com/'}}
-          source={{html: html}}
-          // onNavigationStateChange={onNavigationStateChange}
-          onMessage={onMessage}
-          // injectedJavaScript={script}
-        />
-      }
-    </>
-  )
-}
+  };
 
-export default WebViewScriptSandBox;
+  if (loaded) {
+    return null;
+  }
+
+  return (
+    <WebView
+      ref={webViewRef}
+      onError={(error) => {
+        console.log("error", error.nativeEvent);
+      }}
+      source={{ html }}
+      onMessage={onMessage}
+    />
+  );
+};
+
+export default React.memo(WebViewScriptSandBox);

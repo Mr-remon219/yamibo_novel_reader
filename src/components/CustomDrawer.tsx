@@ -179,6 +179,8 @@ const CustomDrawer: React.FC<DrawerContentComponentProps> = (props) => {
   );
 };
 
+const AVATAR_SIZE = Math.min(px2dp(150), 80);
+
 const styles = StyleSheet.create({
   container: {
     flex: 1,
@@ -187,22 +189,22 @@ const styles = StyleSheet.create({
     flexGrow: 1,
   },
   avatar: {
-    marginLeft: px2dp(20),
-    height: px2dp(150),
-    width: px2dp(150),
+    marginLeft: 16,
+    height: AVATAR_SIZE,
+    width: AVATAR_SIZE,
   },
   image: {
-    borderRadius: px2dp(75),
+    borderRadius: AVATAR_SIZE / 2,
   },
   name: {
-    marginLeft: px2dp(20),
-    marginTop: px2dp(20),
-    marginBottom: px2dp(30),
+    marginLeft: 16,
+    marginTop: 12,
+    marginBottom: 18,
     fontSize: 15,
     fontWeight: 'bold',
   },
   options: {
-    paddingTop: px2dp(10),
+    paddingTop: 6,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   drawerLabelRow: {
@@ -213,12 +215,12 @@ const styles = StyleSheet.create({
     minHeight: 22,
   },
   countBadge: {
-    minWidth: px2dp(40),
+    minWidth: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: px2dp(12),
-    paddingVertical: px2dp(3),
-    borderRadius: px2dp(18),
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 10,
   },
 });
 

@@ -1,11 +1,11 @@
 import 'react-native-gesture-handler';
-import {StyleSheet, View} from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 import LoginWebView from './src/screens/LoginWebView';
-import React, {useEffect} from 'react';
-import {SafeAreaProvider, SafeAreaView} from 'react-native-safe-area-context';
-import {StatusBar} from 'expo-status-bar';
-import AppNavigation from './src/routes';
-import {NavigationContainer} from '@react-navigation/native';
+import React, { useEffect } from 'react';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import AppNavigation, { rootNavigationRef } from './src/routes';
+import { NavigationContainer } from '@react-navigation/native';
 import {useSnapshot} from 'valtio/react';
 import {appStore} from './src/store/appStore';
 import WebViewManager from './src/components/WebViewManager';
@@ -20,6 +20,9 @@ const App: React.FC = () => {
   const theme = getThemeById(config.themeId);
 
   useEffect(() => {
+    if (Platform.OS === 'web') {
+      appStore.webViewReady = true;
+    }
     checkUpdate()
       .then((res) => {
         if (res.hasUpdate) {
@@ -32,7 +35,7 @@ const App: React.FC = () => {
   return (
     <RootSiblingParent>
       <SafeAreaProvider>
-        <NavigationContainer>
+        <NavigationContainer ref={rootNavigationRef}>
           <SafeAreaView style={[styles.container, {backgroundColor: theme.colors.background}]}>
             <StatusBar
               style={theme.statusBarStyle}

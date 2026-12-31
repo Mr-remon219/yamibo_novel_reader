@@ -1,6 +1,6 @@
 import React from 'react';
-import {Options} from '../constants/types';
-import {StyleSheet, TouchableOpacity, View} from 'react-native';
+import { Platform, Pressable, StyleSheet, View } from 'react-native';
+import { Options } from '../constants/types';
 import {useSnapshot} from 'valtio/react';
 import MyText from './MyText';
 import {px2dp} from '../utils';
@@ -19,25 +19,28 @@ const OptionsContainer: React.FC<PropsType> = (props) => {
   return (
     <>
       {options.map((option) => (
-        <View key={option.description} style={{backgroundColor: theme.colors.background}}>
-          <TouchableOpacity
-            style={styles.option}
+        <View key={option.description} style={{ backgroundColor: theme.colors.background }}>
+          <Pressable
             onPress={() => {
               if (option.operation) {
                 option.operation();
               }
             }}
+            style={({ hovered }: any) => [
+              styles.option,
+              hovered && option.operation ? { backgroundColor: theme.colors.surface } : null,
+            ]}
           >
-            <MyText style={[styles.description, {color: theme.colors.text}]}>
+            <MyText style={[styles.description, { color: theme.colors.text }]}>
               {option.description}
             </MyText>
             {Object.prototype.hasOwnProperty.call(option, 'info') && option.info !== undefined ? (
-              <MyText style={[styles.info, {color: theme.colors.textSecondary}]}>
+              <MyText style={[styles.info, { color: theme.colors.textSecondary }]}>
                 {option.info}
               </MyText>
             ) : null}
-          </TouchableOpacity>
-          <View style={[styles.line, {backgroundColor: theme.colors.divider}]} />
+          </Pressable>
+          <View style={[styles.line, { backgroundColor: theme.colors.divider }]} />
         </View>
       ))}
     </>
@@ -49,20 +52,19 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   option: {
-    paddingTop: px2dp(30),
-    paddingBottom: px2dp(30),
-    paddingLeft: px2dp(30),
-    paddingRight: px2dp(30),
+    paddingVertical: Platform.OS === 'web' ? 16 : px2dp(30),
+    paddingHorizontal: Platform.OS === 'web' ? 20 : px2dp(30),
   },
   description: {
     fontSize: 16,
+    fontWeight: '500',
   },
   info: {
     fontSize: 14,
-    marginTop: px2dp(6),
+    marginTop: Platform.OS === 'web' ? 4 : px2dp(6),
   },
   line: {
-    height: px2dp(1),
+    height: StyleSheet.hairlineWidth,
     width: '100%',
   },
 });

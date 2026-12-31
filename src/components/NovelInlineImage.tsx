@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
+  Platform,
   StyleSheet,
   TouchableOpacity,
   View,
@@ -12,7 +13,7 @@ import { useSnapshot } from 'valtio';
 import MyText from './MyText';
 import { getThemeById } from '../constants/themes';
 import { appStore } from '../store/appStore';
-import { getPicByWebView } from '../utils';
+import { getPicByWebViewWithHandle } from '../utils';
 
 interface NovelInlineImageProps {
   url: string;
@@ -47,7 +48,11 @@ const NovelInlineImage: React.FC<NovelInlineImageProps> = ({ url, horizontalPadd
   const theme = getThemeById(snap.config.themeId);
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
 
-  const maxDisplayWidth = Math.max(180, windowWidth - horizontalPadding * 2);
+  const rawColumnLimit =
+    Platform.OS === 'web' && snap.config.novelReader?.desktopMaxWidth
+      ? Math.min(windowWidth, snap.config.novelReader.desktopMaxWidth)
+      : windowWidth;
+  const maxDisplayWidth = Math.max(180, rawColumnLimit - horizontalPadding * 2);
   const normalizedUrl = normalizeNovelImageUrl(url);
 
   const [loading, setLoading] = useState(true);
@@ -73,7 +78,10 @@ const NovelInlineImage: React.FC<NovelInlineImageProps> = ({ url, horizontalPadd
     setLoading(true);
     setErrorMsg(null);
 
-    getPicByWebView(normalizedUrl)
+    const priority = retryToken > 0 ? 'high' : 'normal';
+    const handle = getPicByWebViewWithHandle(normalizedUrl, { priority });
+
+    handle.promise
       .then((res) => {
         if (cancelled) return;
         const resultUri = String(res?.result || normalizedUrl);
@@ -94,6 +102,7 @@ const NovelInlineImage: React.FC<NovelInlineImageProps> = ({ url, horizontalPadd
 
     return () => {
       cancelled = true;
+      handle.cancel();
     };
   }, [normalizedUrl, retryToken]);
 

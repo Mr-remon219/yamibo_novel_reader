@@ -1,12 +1,13 @@
 import {appStore} from "../store/appStore";
-import {Dimensions, Image} from "react-native";
+import {Image, Platform} from "react-native";
 import {parse, HTMLElement} from 'node-html-parser';
 import {TextDecoder} from 'text-encoding';
 import {subscribe} from "valtio";
 import {getFilename} from "expo-asset/build/AssetUris";
 import {MMKVGetJson, MMKVSetJson, MMKVStorage} from "../store/MKKVStorage";
 import Toast from "react-native-root-toast";
-import * as Application from 'expo-application';
+import {nativeApplicationVersion} from '../platform/application';
+import {getDesktopBridge, isDesktopEnv} from '../platform/desktopBridge';
 import {
   deleteAsync,
   documentDirectory,
@@ -15,7 +16,7 @@ import {
   makeDirectoryAsync,
   readDirectoryAsync,
   writeAsStringAsync
-} from "expo-file-system";
+} from "../platform/fileCache";
 import {
   buildFavoritesApiUrl,
   buildFavoritesHtmlUrl,
@@ -70,17 +71,52 @@ import {
   updateFavoriteReadStatusInList,
   updateFavoriteTagsInList,
 } from "./favoriteService";
-import {WIDTH} from "../constants/Dimensions";
+import {px2dp} from "../constants/Dimensions";
 import {RefObject} from "react";
-import {WebView} from "react-native-webview";
-import app from "../../App";
+import {registerWebViewRequest, resolveWebViewResponse} from "./webViewBridge";
+import {
+  blobToDataUrlWithNewReader,
+  clearMemoryPicCache,
+  enqueueImageFetch,
+  getCachedPic,
+  type ImageFetchHandle,
+  type ImagePriority,
+  type PicData,
+} from "./imagePipeline";
+import {
+  clearBoundedDocCache,
+  dedupeDocRequest,
+  getBoundedDocCache,
+  prefetchNovelThreadPage as prefetchNovelThreadPagePipeline,
+  runBoundedPicListPrefetch,
+  setBoundedDocCache,
+  setDefaultDocFetcher,
+} from "./docPipeline";
 
+export { px2dp };
 
-const fileReader = new FileReader();
+export interface WebViewInjectTarget {
+  injectJavaScript?: (script: string) => void;
+}
+
+// Single O(1) adapter forwarding legacy appStore.webViewResult writes into webViewBridge
+subscribe(appStore.webViewResult, () => {
+  const keys = Object.keys(appStore.webViewResult);
+  for (const hash of keys) {
+    const msg = appStore.webViewResult[hash];
+    if (msg) {
+      delete appStore.webViewResult[hash];
+      resolveWebViewResponse({ ...msg, hash });
+    }
+  }
+});
 
 export function webViewRedirectTo(url: string) {
   appStore.webViewUrl = '';
-  setImmediate(() => {
+  const schedule = typeof setImmediate === 'function'
+    ? setImmediate
+    : (fn: () => void) => setTimeout(fn, 0);
+  schedule(() => {
     appStore.webViewUrl = String(url);
   });
 }
@@ -96,44 +132,88 @@ export function getDocByWebView(
   payload: string | null = null,
   options?: { skipCache?: boolean },
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const urlKey = String(url);
-    const useCache = shouldUseDocCache(urlKey, method, options?.skipCache, NO_CACHE_LIST);
-    if (useCache && Object.prototype.hasOwnProperty.call(appStore.urlRequestCache, urlKey)) {
-      resolve(appStore.urlRequestCache[urlKey]);
-    } else {
-      const hash = getHash()
+  const urlKey = String(url);
+  const useCache = shouldUseDocCache(urlKey, method, options?.skipCache, NO_CACHE_LIST);
+  if (useCache) {
+    const cached = getBoundedDocCache(appStore.urlRequestCache, urlKey);
+    if (cached !== undefined) {
+      return Promise.resolve(cached);
+    }
+  }
+
+  return dedupeDocRequest(urlKey, useCache, async () => {
+    const desktopBridge = getDesktopBridge();
+    if (desktopBridge) {
+      let res = await desktopBridge.fetchDoc({
+        url: urlKey,
+        method,
+        timeout,
+        payload,
+      });
+      if (
+        res.code === 200 &&
+        typeof res.result === 'string' &&
+        res.result.startsWith('<script')
+      ) {
+        try {
+          const signedPath = await desktopBridge.evalSignScript(res.result, urlKey);
+          const signedUrl = signedPath.startsWith('http')
+            ? signedPath
+            : replaceUrlPathAndQuery(signedPath, urlKey);
+          res = await desktopBridge.fetchDoc({
+            url: signedUrl,
+            method: 'GET',
+            timeout,
+            payload: null,
+          });
+        } catch (err) {
+          throw err;
+        }
+      }
+      if (res.code === 200) {
+        if (useCache) {
+          setBoundedDocCache(appStore.urlRequestCache, urlKey, res.result);
+        }
+        return res.result;
+      }
+      errorHandler(res.code);
+      throw res.result;
+    }
+
+    const hash = getHash();
+    return new Promise<string>((resolve, reject) => {
+      registerWebViewRequest(
+        hash,
+        (msg) => {
+          if (useCache) {
+            setBoundedDocCache(appStore.urlRequestCache, urlKey, msg.result);
+          }
+          resolve(msg.result);
+        },
+        (err) => {
+          const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+          const result = err && typeof err === 'object' && 'result' in err ? err.result : err;
+          reject(result);
+          if (code !== undefined) {
+            errorHandler(code);
+          }
+        },
+        timeout + 3000,
+      );
       appStore.webViewRequest[hash] = {
         type: 'doc',
         method: method,
         url: urlKey,
         timeout: timeout,
-        payload: payload
-      }
-      let timer: ReturnType<typeof setTimeout>;
-      const unsubscribe = subscribe(appStore.webViewResult, () => {
-        if (Object.prototype.hasOwnProperty.call(appStore.webViewResult, hash)) {
-          clearTimeout(timer);
-          unsubscribe();
-          if (appStore.webViewResult[hash].code === 200) {
-            if (useCache) {
-              appStore.urlRequestCache[urlKey] = appStore.webViewResult[hash].result;
-            }
-            resolve(appStore.webViewResult[hash].result);
-          } else {
-            reject(appStore.webViewResult[hash].result)
-            errorHandler(appStore.webViewResult[hash].code)
-          }
-          delete appStore.webViewResult[hash]
-        }
-      });
-      timer = setTimeout(() => {
-        unsubscribe();
-        reject('timer timeout');
-      }, timeout + 3000);
-    }
-  })
+        payload: payload,
+      };
+    });
+  });
 }
+
+setDefaultDocFetcher((url: string) =>
+  getDocByWebView(url, 'GET', 30000, null, { skipCache: false }),
+);
 
 export function getTitlesByWebView(url: string): Promise<any[]> {
   return new Promise((resolve, reject) => {
@@ -161,88 +241,243 @@ export function getTitlesByWebView(url: string): Promise<any[]> {
   })
 }
 
-export function getPicByWebView(url: string, method = 'GET', timeout: number = 30000): Promise<any> {
-  return getImageInCache(url2FileName(url)).then(res => {
-    if (res.exist) {
-      return new Promise((resolve, reject) => {
-        Image.getSize(res.uri, (width, height) => {
-          resolve({
-            hash: getHash(),
-            url: url,
-            timeout: timeout,
-            code: 200,
-            result: res.uri,
-            width: width,
-            height: height
-          })
-        })
-      })
-    } else {
-      return getPic()
+function getImageDimensions(uri: string): Promise<{ width: number; height: number }> {
+  return new Promise((resolve) => {
+    if (typeof Image !== 'undefined' && typeof Image.getSize === 'function') {
+      Image.getSize(
+        uri,
+        (width, height) => resolve({ width, height }),
+        () => resolve({ width: 0, height: 0 }),
+      );
+      return;
     }
-  }).catch(err => {
-    return getPic()
-  })
+    if (typeof globalThis !== 'undefined' && typeof (globalThis as any).Image === 'function') {
+      const BrowserImage = (globalThis as any).Image;
+      const img = new BrowserImage();
+      img.onload = () => resolve({ width: img.naturalWidth || 0, height: img.naturalHeight || 0 });
+      img.onerror = () => resolve({ width: 0, height: 0 });
+      img.src = uri;
+      return;
+    }
+    resolve({ width: 0, height: 0 });
+  });
+}
 
-  function getPic() {
-    if (!url.startsWith('http') || url.includes('bbs.yamibo.com')) {
-      const hash = getHash()
-      appStore.webViewRequest[hash] = {
-        type: 'pic',
-        url: url,
-        method: method,
-        timeout: timeout
-      }
-      return new Promise((resolve, reject) => {
-        let timer
-        const unsubscribe = subscribe(appStore.webViewResult, () => {
-          if (appStore.webViewResult.hasOwnProperty(hash)) {
-            clearTimeout(timer);
-            unsubscribe();
-            if (appStore.webViewResult[hash].code === 200) {
-              // resolve(appStore.webViewResult[hash]);
-              saveImageToCache(appStore.webViewResult[hash].result, url2FileName(url), 'b64').then(() => {
-                getPicByWebView(url, method, timeout).then(res => resolve(res))
-              }).catch(err => resolve(appStore.webViewResult[hash]))
-            } else {
-              reject(appStore.webViewResult[hash].result);
-              errorHandler(appStore.webViewResult[hash].code)
-            }
-            delete appStore.webViewResult[hash]
-          }
-        });
-        timer = setTimeout(() => {
-          unsubscribe();
-          reject('timer timeout');
-        }, timeout + 3000);
-      });
-    } else {
-      return new Promise(async (resolve, reject) => {
-        try {
-          const response = await fetch(String(url));
-          const imageBlob = await response.blob()
-          fileReader.onload = () => {
-            const base64Data = fileReader.result;
-            saveImageToCache(base64Data, url2FileName(url), 'blob').then(() => {
-              getPicByWebView(url, method, timeout).then(res => resolve(res))
-            })
-          };
-          fileReader.onerror = (e) => {
-            throw new Error(e.type)
-          }
-          fileReader.readAsDataURL(imageBlob);
-        } catch (e) {
-          reject({
-            hash: getHash(),
-            url: url,
-            timeout: 0,
-            code: 602, //Pic host error
-            result: String(e)
-          })
-        }
-      })
-    }
+export function getPicByWebViewWithHandle(
+  url: string,
+  options?: { method?: string; timeout?: number; priority?: ImagePriority },
+): ImageFetchHandle {
+  const normalizedUrl = String(url || '').trim();
+  const method = options?.method ?? 'GET';
+  const timeout = options?.timeout ?? 30000;
+  const priority = options?.priority ?? 'normal';
+
+  if (!normalizedUrl) {
+    return {
+      promise: Promise.reject(new Error('Empty image URL')),
+      boostPriority: () => {},
+      cancel: () => {},
+    };
   }
+
+  const cached = getCachedPic(normalizedUrl);
+  if (cached) {
+    return {
+      promise: Promise.resolve(cached),
+      boostPriority: () => {},
+      cancel: () => {},
+    };
+  }
+
+  return enqueueImageFetch(
+    normalizedUrl,
+    async (): Promise<PicData> => {
+      const desktopBridge = getDesktopBridge();
+      if (desktopBridge) {
+        const res = await desktopBridge.fetchPic({ url: normalizedUrl, timeout });
+        if (res.code === 200) {
+          return {
+            hash: getHash(),
+            url: normalizedUrl,
+            timeout,
+            code: 200,
+            result: res.result,
+            width: res.width || 0,
+            height: res.height || 0,
+          };
+        }
+        errorHandler(res.code);
+        throw res.result;
+      }
+
+      if (Platform.OS !== 'web') {
+        try {
+          const cachedDisk = await getImageInCache(url2FileName(normalizedUrl));
+          if (cachedDisk.exist && cachedDisk.uri) {
+            const dims = await getImageDimensions(cachedDisk.uri);
+            return {
+              hash: getHash(),
+              url: normalizedUrl,
+              timeout,
+              code: 200,
+              result: cachedDisk.uri,
+              width: dims.width,
+              height: dims.height,
+            };
+          }
+        } catch {
+          // Continue to network fetch on cache lookup failure
+        }
+      }
+
+      if (!normalizedUrl.startsWith('http') || normalizedUrl.includes('bbs.yamibo.com')) {
+        if (Platform.OS === 'web') {
+          try {
+            const response = await fetch(normalizedUrl);
+            if (!response.ok) {
+              throw {
+                hash: getHash(),
+                url: normalizedUrl,
+                timeout: 0,
+                code: response.status,
+                result: String(response.status),
+              };
+            }
+            const imageBlob = await response.blob();
+            const base64Data = await blobToDataUrlWithNewReader(imageBlob);
+            const dims = await getImageDimensions(base64Data);
+            return {
+              hash: getHash(),
+              url: normalizedUrl,
+              timeout,
+              code: 200,
+              result: base64Data,
+              width: dims.width,
+              height: dims.height,
+            };
+          } catch (e) {
+            throw {
+              hash: getHash(),
+              url: normalizedUrl,
+              timeout: 0,
+              code: 602,
+              result: String(e),
+            };
+          }
+        }
+
+        const hash = getHash();
+        const msg = await new Promise<any>((resolve, reject) => {
+          registerWebViewRequest(
+            hash,
+            (resMsg) => resolve(resMsg),
+            (err) => {
+              const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+              const result = err && typeof err === 'object' && 'result' in err ? err.result : err;
+              if (code !== undefined) {
+                errorHandler(code);
+              }
+              reject(result);
+            },
+            timeout + 3000,
+          );
+          appStore.webViewRequest[hash] = {
+            type: 'pic',
+            url: normalizedUrl,
+            method,
+            timeout,
+          };
+        });
+
+        let finalUri = msg.result;
+        let finalW = Number(msg.width) || 0;
+        let finalH = Number(msg.height) || 0;
+        try {
+          const savedPath = await saveImageToCache(msg.result, url2FileName(normalizedUrl), 'b64');
+          if (savedPath) {
+            finalUri = savedPath;
+            if (!finalW || !finalH) {
+              const dims = await getImageDimensions(savedPath);
+              finalW = dims.width;
+              finalH = dims.height;
+            }
+          }
+        } catch {
+          // Fallback to base64 payload returned by WebView
+        }
+        return {
+          hash,
+          url: normalizedUrl,
+          timeout,
+          code: 200,
+          result: finalUri,
+          width: finalW,
+          height: finalH,
+        };
+      }
+
+      try {
+        const response = await fetch(normalizedUrl);
+        if (!response.ok) {
+          throw {
+            hash: getHash(),
+            url: normalizedUrl,
+            timeout: 0,
+            code: response.status,
+            result: String(response.status),
+          };
+        }
+        const imageBlob = await response.blob();
+        const base64Data = await blobToDataUrlWithNewReader(imageBlob);
+        let finalUri = base64Data;
+        if (Platform.OS !== 'web') {
+          try {
+            const savedPath = await saveImageToCache(base64Data, url2FileName(normalizedUrl), 'blob');
+            if (savedPath) {
+              finalUri = savedPath;
+            }
+          } catch {
+            // Keep base64 URI if disk save fails
+          }
+        }
+        const dims = await getImageDimensions(finalUri);
+        return {
+          hash: getHash(),
+          url: normalizedUrl,
+          timeout,
+          code: 200,
+          result: finalUri,
+          width: dims.width,
+          height: dims.height,
+        };
+      } catch (e) {
+        if (e && typeof e === 'object' && 'code' in e) {
+          throw e;
+        }
+        throw {
+          hash: getHash(),
+          url: normalizedUrl,
+          timeout: 0,
+          code: 602,
+          result: String(e),
+        };
+      }
+    },
+    priority,
+  );
+}
+
+export function getPicByWebView(
+  url: string,
+  method = 'GET',
+  timeout: number = 30000,
+  options?: { priority?: ImagePriority },
+): Promise<PicData> {
+  return getPicByWebViewWithHandle(url, {
+    method,
+    timeout,
+    priority: options?.priority,
+  }).promise;
 }
 
 export function checkImageListInMKKV(id) {
@@ -298,10 +533,7 @@ export function errorHandler(code) {
   }
 }
 
-export function px2dp(uiElementPx) {
-  const uiWidthPx = 750;
-  return (uiElementPx * WIDTH) / uiWidthPx;
-}
+// px2dp is re-exported from ../constants/Dimensions above
 
 export function uniqueJsonArray(array) {
   return array.reduce((accumulator, currentValue) => {
@@ -370,27 +602,31 @@ export async function ensureDirExists(dir) {
   }
 }
 
-export function saveImageToCache(data, fileName, type) {
+export function saveImageToCache(data: string, fileName: string, type: 'b64' | 'blob'): Promise<string> {
   return new Promise(async (resolve, reject) => {
     try {
+      if (Platform.OS === 'web' || !documentDirectory) {
+        resolve(data);
+        return;
+      }
       let base64Data = '';
       if (type === 'b64') {
-        const matches = data.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-        base64Data = matches[2];
+        const matches = String(data).match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+        base64Data = matches ? matches[2] : String(data).split(',')[1] || '';
       } else if (type === 'blob') {
-        base64Data = data.split(',')[1];
+        base64Data = String(data).split(',')[1] || '';
+      }
+      if (!base64Data) {
+        throw new Error('Empty base64 image payload');
       }
       const cacheDirectory = documentDirectory + 'cache/images/';
       await ensureDirExists(cacheDirectory);
       const cachePath = cacheDirectory + fileName;
-      writeAsStringAsync(cachePath, base64Data, {
+      await writeAsStringAsync(cachePath, base64Data, {
         encoding: EncodingType.Base64,
-      }).then(() => {
-        console.log('图片已成功写入缓存文件夹:', cachePath);
-        resolve('success');
-      })
+      });
+      resolve(cachePath);
     } catch (error) {
-      console.error('保存图片到缓存文件夹时发生错误:', error);
       reject(error);
     }
   });
@@ -646,15 +882,23 @@ const clearDirectory = async (directoryUri) => {
 };
 
 export async function clearCache() {
-  await clearDirectory(documentDirectory + `cache/`)
-  await clearDirectory(documentDirectory + `downloads/`)
+  if (Platform.OS !== 'web' && documentDirectory) {
+    await clearDirectory(documentDirectory + `cache/`);
+    await clearDirectory(documentDirectory + `downloads/`);
+  }
+  clearMemoryPicCache();
+  clearBoundedDocCache(appStore.urlRequestCache);
+  const desktopBridge = getDesktopBridge();
+  if (desktopBridge) {
+    await desktopBridge.clearImageCache();
+  }
   MMKVStorage.getAllKeys().forEach(key => {
     if (key.includes('imageList.')) {
-      MMKVStorage.delete(key)
+      MMKVStorage.delete(key);
     }
-  })
-  MMKVStorage.delete('imageList')
-  Toast.show('清除成功！', {position: 0})
+  });
+  MMKVStorage.delete('imageList');
+  Toast.show('清除成功！', {position: 0});
 }
 
 export async function checkLogin() {
@@ -699,7 +943,7 @@ export async function checkUpdate() {
           resolve({hasUpdate: false});
           return;
         }
-        const current = normalizeSemver(Application.nativeApplicationVersion || '1.0.0');
+        const current = normalizeSemver(nativeApplicationVersion || '1.0.0');
         const latest = normalizeSemver(String(data.tag_name));
         if (current !== latest) {
           resolve({hasUpdate: true, data: {version: data.tag_name, info: data.body, url: data.html_url}});
@@ -784,8 +1028,12 @@ export const storageReadProgress = (id: string, page: number) => {
   MMKVSetJson('readProgress', appStore.readProgress)
 }
 
-export const insertImageToWebview = (webViewRef: RefObject<WebView>, index: number, picData) => {
-  if (webViewRef.current) {
+export const insertImageToWebview = (
+  webViewRef: RefObject<WebViewInjectTarget | null>,
+  index: number,
+  picData: Pick<PicData, 'result'>,
+) => {
+  if (webViewRef.current && typeof webViewRef.current.injectJavaScript === 'function') {
     webViewRef.current.injectJavaScript(`
       try{
         var divElement = document.querySelector('div[id="${index}"]');
@@ -803,54 +1051,21 @@ export const insertImageToWebview = (webViewRef: RefObject<WebView>, index: numb
   }
 }
 
-export const getPicListThread = async (imageList: string[], webViewRef: RefObject<WebView>) => {
-  appStore.reading = true
-  let errCount = 0;
-  const finishMap = {};
-  while(Object.keys(finishMap).length < imageList.length && errCount < 5 && appStore.reading) {
-    try{
-      let index = appStore.readingPage - 1
-      const target = imageList[index]
-      if(!finishMap[target]) {
-        console.log(index)
-        const picData = await getPicByWebView(target)
-        insertImageToWebview(webViewRef, index, picData)
-        finishMap[target] = true
-      }else {
-        // 优先往后找
-        let behindFinish = index + 1 === imageList.length;
-        while(index + 1 < imageList.length) {
-          index++
-          const target = imageList[index]
-          if(!finishMap[target]) {
-            console.log(index)
-            const picData = await getPicByWebView(target)
-            insertImageToWebview(webViewRef, index, picData)
-            finishMap[target] = true
-            if(index === imageList.length - 1) behindFinish = true
-            break
-          }else if(index === imageList.length - 1) behindFinish = true
-        }
-        // 其次往前找
-        if(behindFinish) {
-          index = appStore.readingPage - 1
-          while(index >= 1) {
-            index--
-            const target = imageList[index]
-            if(!finishMap[target]) {
-              console.log(index)
-              const picData = await getPicByWebView(target)
-              insertImageToWebview(webViewRef, index, picData)
-              finishMap[target] = true
-              break
-            }
-          }
-        }
-      }
-    }catch (e) {
-      errCount++
-    }
-  }
+export const getPicListThread = async (
+  imageList: string[],
+  webViewRef: RefObject<WebViewInjectTarget | null>,
+) => {
+  appStore.reading = true;
+  await runBoundedPicListPrefetch(
+    imageList,
+    () => appStore.readingPage,
+    () => appStore.reading,
+    (url, priority) => getPicByWebView(url, 'GET', 30000, { priority }),
+    (index, picData) => {
+      insertImageToWebview(webViewRef, index, picData);
+    },
+    { concurrency: 3, lookahead: 4, maxErrors: 5 },
+  );
 }
 
 export const getSettingReadDirection = (): ENUM_SETTING_DIRECTION => {
@@ -934,6 +1149,22 @@ export async function getNextNovelSearchPage(
     : `https://bbs.yamibo.com/${nextPageUrl.replace(/^\//, '')}`;
   const html = await getDocByWebView(fullUrl, 'GET', 30000, null, { skipCache: true });
   return parseNovelSearchResult(html);
+}
+
+export async function prefetchNovelThreadPage(
+  tid: string,
+  page: number,
+  authorOnly: boolean = true,
+  authorId?: string,
+  fetcher?: (url: string) => Promise<string>,
+): Promise<ParsedNovelThreadPage | null> {
+  return prefetchNovelThreadPagePipeline(
+    tid,
+    page,
+    authorOnly,
+    authorId,
+    fetcher ?? ((url: string) => getDocByWebView(url, 'GET', 30000, null, { skipCache: false })),
+  );
 }
 
 export async function getNovelThreadPage(

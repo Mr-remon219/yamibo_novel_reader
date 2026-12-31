@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
   Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -17,7 +18,8 @@ import { useIsFocused } from '@react-navigation/native';
 import type { StackScreenProps } from '@react-navigation/stack';
 import { StatusBar } from 'expo-status-bar';
 import Toast from 'react-native-root-toast';
-import { VolumeManager } from 'react-native-volume-manager';
+import { VolumeManager } from '../platform/volumeManager';
+import { getDesktopBridge } from '../platform/desktopBridge';
 import { useSnapshot } from 'valtio';
 import MyText from '../components/MyText';
 import NovelInlineImage from '../components/NovelInlineImage';
@@ -33,11 +35,17 @@ import type {
   NovelTocEntry,
   ParsedNovelThreadPage,
 } from '../constants/types';
-import { LOGIN_URL, buildFindPostUrl, getMobileThreadUrl } from '../constants/urls';
+import {
+  LOGIN_URL,
+  buildFindPostUrl,
+  buildNovelThreadUrl,
+  getMobileThreadUrl,
+} from '../constants/urls';
 import { appStore } from '../store/appStore';
 import {
   getNovelThreadPage,
   getNovelThreadPageByUrl,
+  prefetchNovelThreadPage,
   saveNovelReadProgress,
   setScriptConversionMode,
   setThemeId,
@@ -45,6 +53,15 @@ import {
   updateNovelReaderConfig,
   webViewRedirectTo,
 } from '../utils';
+import {
+  mergeAppendedNovelPage,
+  mergePrependedNovelPage,
+  resolveActiveScrollPage,
+  shouldTriggerScrollAppend,
+  shouldTriggerScrollPrefetch,
+  type ScrollPageSegment,
+} from '../utils/scrollWindow';
+import { resolveActiveTocIndex } from '../utils/tocPosition';
 import {
   SCRIPT_CONVERSION_OPTIONS,
   convertChinese,
@@ -84,6 +101,8 @@ const AUTO_OP_SCAN_MAX_PAGES = 20;
 const OP_SCAN_CONCURRENCY = 3;
 const FULL_OP_CACHE_TTL_MS = 10 * 60 * 1000;
 const FULL_OP_CACHE_MAX_ITEMS = 20;
+const TOC_ROW_HEIGHT = 54;
+const MAX_SCROLL_WINDOW_PAGES = 8;
 
 interface CachedFullOpToc {
   authorId: string;
@@ -126,6 +145,10 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const isFocused = useIsFocused();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
 
+  const isDesktopLayout = Platform.OS === 'web' || windowWidth >= 960;
+  const isWideDesktop = windowWidth >= 960;
+  const desktopMaxWidth = Math.max(560, Math.min(1040, readerConfig.desktopMaxWidth ?? 760));
+
   // Initialize from saved progress once on mount
   const initialSaved = useMemo(() => appStore.novelReadProgress[tid], [tid]);
   const [currentPage, setCurrentPage] = useState<number>(initialSaved?.page ?? 1);
@@ -135,10 +158,14 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const [resolvedAuthorId, setResolvedAuthorId] = useState<string | undefined>(paramAuthorId);
 
   const [parsedPage, setParsedPage] = useState<ParsedNovelThreadPage | null>(null);
+  const [scrollSegments, setScrollSegments] = useState<ScrollPageSegment[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadingMoreBottom, setLoadingMoreBottom] = useState<boolean>(false);
+  const [loadingMoreTop, setLoadingMoreTop] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hudVisible, setHudVisible] = useState<boolean>(false);
   const [activePanel, setActivePanel] = useState<ActivePanel>('none');
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [revealedSpoilers, setRevealedSpoilers] = useState<Record<string, boolean>>({});
   const [pagedSliceIndex, setPagedSliceIndex] = useState<number>(
     initialSaved?.pagedSliceIndex ?? 0,
@@ -156,6 +183,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const [opOrdinalInput, setOpOrdinalInput] = useState<string>('');
   const [tocTab, setTocTab] = useState<TocTab>('floors');
   const [tocScrollActivePid, setTocScrollActivePid] = useState<string | null>(null);
+  const [activeFloorLabel, setActiveFloorLabel] = useState<string | null>(null);
   const [showAllFloors, setShowAllFloors] = useState<boolean>(false);
   const [chapterQuery, setChapterQuery] = useState<string>('');
   const [tocDescending, setTocDescending] = useState<boolean>(false);
@@ -173,9 +201,10 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const pagedTurnRef = useRef<NovelPagedTurnViewHandle>(null);
   const tocListRef = useRef<FlatList<IndexedTocEntry>>(null);
   const fullOpListRef = useRef<FlatList<IndexedTocEntry>>(null);
+  const fallbackFloorsListRef = useRef<FlatList<IndexedTocEntry>>(null);
   const opPagesMapRef = useRef<Map<number, ParsedNovelThreadPage>>(new Map());
   const opScanSeqRef = useRef<number>(0);
-  const hasAutoScrolledFullOpRef = useRef<boolean>(false);
+  const userInteractedTocRef = useRef<boolean>(false);
   const scrollMetricsRef = useRef<{ offsetY: number; contentHeight: number; layoutHeight: number }>({
     offsetY: 0,
     contentHeight: 0,
@@ -204,7 +233,29 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const pagedAnchorRef = useRef<{ pageKey: string; anchor: NovelSliceAnchor } | null>(null);
   const authorOnlyRef = useRef<boolean>(authorOnly);
   authorOnlyRef.current = authorOnly;
+  const currentPageRef = useRef<number>(currentPage);
+  currentPageRef.current = currentPage;
+  const resolvedAuthorIdRef = useRef<string | undefined>(resolvedAuthorId);
+  resolvedAuthorIdRef.current = resolvedAuthorId;
+  const parsedPageRef = useRef<ParsedNovelThreadPage | null>(parsedPage);
+  parsedPageRef.current = parsedPage;
+  const scrollSegmentsRef = useRef<ScrollPageSegment[]>(scrollSegments);
+  scrollSegmentsRef.current = scrollSegments;
+
   const postOffsetsRef = useRef<Record<string, number>>({});
+  const postRelOffsetsRef = useRef<Record<string, { page: number; y: number }>>({});
+  const pageOffsetsRef = useRef<Record<number, number>>({});
+  const pageHeightsRef = useRef<Record<number, number>>({});
+  const lastScrollYRef = useRef<number>(0);
+  const appendingPageRef = useRef<number | null>(null);
+  const prependingPageRef = useRef<number | null>(null);
+  const prefetchedPagesRef = useRef<Set<number>>(new Set());
+  const pendingScrollCompRef = useRef<{
+    type: 'trimTop' | 'prependTop';
+    baseScrollY: number;
+    removedHeight: number;
+    prevContentHeight: number;
+  } | null>(null);
   const lastActiveScrollPidRef = useRef<string | null>(null);
   const requestSeqRef = useRef<number>(0);
 
@@ -213,12 +264,32 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     [snap.favorites, tid],
   );
 
+  // Sync fullscreen status on desktop
+  useEffect(() => {
+    const bridge = getDesktopBridge();
+    if (bridge) {
+      bridge.windowControls.isFullscreen().then(setIsFullscreen).catch(() => {});
+    }
+  }, []);
+
   // Clock ticker for unobtrusive status bar
   useEffect(() => {
     const timer = setInterval(() => {
       setClockText(formatClock(new Date()));
     }, 30000);
     return () => clearInterval(timer);
+  }, []);
+
+  const getPostScrollY = useCallback((pid: string): number | undefined => {
+    const rel = postRelOffsetsRef.current[pid];
+    if (rel) {
+      const segY = pageOffsetsRef.current[rel.page];
+      if (typeof segY === 'number') {
+        return segY + rel.y;
+      }
+      return rel.y;
+    }
+    return postOffsetsRef.current[pid];
   }, []);
 
   const persistProgress = useCallback(
@@ -233,11 +304,16 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         return;
       }
       const m = scrollMetricsRef.current;
-      const scrollable = Math.max(1, m.contentHeight - m.layoutHeight);
-      const computedRatio =
-        m.contentHeight > m.layoutHeight
-          ? Math.max(0, Math.min(1, m.offsetY / scrollable))
-          : 0;
+      const activePg = overrides?.page ?? currentPageRef.current;
+      const activePageY = pageOffsetsRef.current[activePg];
+      const activePageH = pageHeightsRef.current[activePg];
+      let computedRatio = 0;
+      if (typeof activePageY === 'number' && typeof activePageH === 'number' && activePageH > 0) {
+        computedRatio = Math.max(0, Math.min(1, (m.offsetY - activePageY) / Math.max(1, activePageH)));
+      } else if (m.contentHeight > m.layoutHeight) {
+        const scrollable = Math.max(1, m.contentHeight - m.layoutHeight);
+        computedRatio = Math.max(0, Math.min(1, m.offsetY / scrollable));
+      }
       const effectiveRatio =
         overrides?.scrollRatio ??
         (pendingScrollRatioRef.current !== null ? pendingScrollRatioRef.current : computedRatio);
@@ -249,7 +325,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       saveNovelReadProgress(
         {
           tid,
-          page: overrides?.page ?? currentPage,
+          page: activePg,
           authorOnly: overrides?.authorOnly ?? authorOnly,
           scrollRatio: effectiveRatio,
           pagedSliceIndex: overrides?.pagedSliceIndex ?? pagedSliceIndexRef.current,
@@ -271,9 +347,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     },
     [
       tid,
-      currentPage,
       authorOnly,
-      pagedSliceIndex,
       parsedPage,
       paramTitle,
       paramAuthorName,
@@ -318,12 +392,85 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   }, []);
 
   const applyLoadedPage = useCallback(
-    (result: ParsedNovelThreadPage, effectiveAuthorOnly?: boolean) => {
+    (
+      result: ParsedNovelThreadPage,
+      effectiveAuthorOnly?: boolean,
+      windowMode: 'reset' | 'append' | 'prepend' = 'reset',
+    ) => {
       const isAuthorOnlyPage =
         typeof effectiveAuthorOnly === 'boolean' ? effectiveAuthorOnly : authorOnlyRef.current;
-      setParsedPage(result);
-      setCurrentPage(result.currentPage);
+
+      if (windowMode === 'reset') {
+        const nextSegs: ScrollPageSegment[] = [{ page: result.currentPage, parsed: result }];
+        scrollSegmentsRef.current = nextSegs;
+        setScrollSegments(nextSegs);
+        setParsedPage(result);
+        currentPageRef.current = result.currentPage;
+        setCurrentPage(result.currentPage);
+        setTocScrollActivePid(result.posts[0]?.pid ?? null);
+        setActiveFloorLabel(result.posts[0]?.floorLabel ?? null);
+      } else if (windowMode === 'append') {
+        const prevSegs = scrollSegmentsRef.current;
+        const { segments: nextSegs, trimmedTopCount } = mergeAppendedNovelPage(
+          prevSegs,
+          result,
+          MAX_SCROLL_WINDOW_PAGES,
+        );
+        if (trimmedTopCount > 0) {
+          const trimmedSegs = prevSegs.slice(0, trimmedTopCount);
+          let removedHeight = 0;
+          for (const s of trimmedSegs) {
+            removedHeight += pageHeightsRef.current[s.page] || 0;
+            delete pageOffsetsRef.current[s.page];
+            delete pageHeightsRef.current[s.page];
+            for (const p of s.parsed.posts) {
+              delete postRelOffsetsRef.current[p.pid];
+              delete postOffsetsRef.current[p.pid];
+            }
+          }
+          pendingScrollCompRef.current = {
+            type: 'trimTop',
+            baseScrollY: lastScrollYRef.current,
+            removedHeight,
+            prevContentHeight: scrollMetricsRef.current.contentHeight,
+          };
+        }
+        scrollSegmentsRef.current = nextSegs;
+        setScrollSegments(nextSegs);
+        // Keep parsedPage's maxPage synced if it grew
+        setParsedPage((prev) =>
+          prev && result.maxPage > prev.maxPage ? { ...prev, maxPage: result.maxPage } : prev || result,
+        );
+      } else if (windowMode === 'prepend') {
+        const prevSegs = scrollSegmentsRef.current;
+        const { segments: nextSegs, trimmedBottomCount } = mergePrependedNovelPage(
+          prevSegs,
+          result,
+          MAX_SCROLL_WINDOW_PAGES,
+        );
+        if (trimmedBottomCount > 0) {
+          const trimmedSegs = prevSegs.slice(prevSegs.length - trimmedBottomCount);
+          for (const s of trimmedSegs) {
+            delete pageOffsetsRef.current[s.page];
+            delete pageHeightsRef.current[s.page];
+            for (const p of s.parsed.posts) {
+              delete postRelOffsetsRef.current[p.pid];
+              delete postOffsetsRef.current[p.pid];
+            }
+          }
+        }
+        pendingScrollCompRef.current = {
+          type: 'prependTop',
+          baseScrollY: lastScrollYRef.current,
+          removedHeight: 0,
+          prevContentHeight: scrollMetricsRef.current.contentHeight,
+        };
+        scrollSegmentsRef.current = nextSegs;
+        setScrollSegments(nextSegs);
+      }
+
       if (result.authorId) {
+        resolvedAuthorIdRef.current = result.authorId;
         setResolvedAuthorId(result.authorId);
       }
       if (typeof effectiveAuthorOnly === 'boolean') {
@@ -374,6 +521,15 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     [updateOpMetaFromPage],
   );
 
+  const resetScrollWindowInFlightState = useCallback(() => {
+    appendingPageRef.current = null;
+    prependingPageRef.current = null;
+    prefetchedPagesRef.current.clear();
+    pendingScrollCompRef.current = null;
+    setLoadingMoreBottom(false);
+    setLoadingMoreTop(false);
+  }, []);
+
   const loadThreadPage = useCallback(
     async (
       targetPage: number,
@@ -382,9 +538,13 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       opts?: { skipCache?: boolean; resetPosition?: boolean },
     ) => {
       const seq = ++requestSeqRef.current;
+      resetScrollWindowInFlightState();
       setLoading(true);
       setErrorMsg(null);
       postOffsetsRef.current = {};
+      postRelOffsetsRef.current = {};
+      pageOffsetsRef.current = {};
+      pageHeightsRef.current = {};
       lastActiveScrollPidRef.current = null;
       setRevealedSpoilers({});
       hasRestoredScrollRef.current = false;
@@ -392,6 +552,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       if (opts?.resetPosition) {
         pendingScrollRatioRef.current = 0;
         scrollMetricsRef.current.offsetY = 0;
+        lastScrollYRef.current = 0;
         pagedSliceIndexRef.current = 0;
         setPagedSliceIndex(0);
       }
@@ -405,12 +566,12 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
           Boolean(opts?.skipCache),
         );
         if (seq !== requestSeqRef.current) return;
-        applyLoadedPage(result, targetAuthorOnly);
+        applyLoadedPage(result, targetAuthorOnly, 'reset');
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err || '正文加载失败');
         setErrorMsg(msg);
-        if (parsedPage) {
+        if (parsedPageRef.current) {
           Toast.show(`加载失败：${msg}`, { position: 0 });
         }
       } finally {
@@ -419,7 +580,80 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         }
       }
     },
-    [tid, applyLoadedPage, parsedPage],
+    [tid, applyLoadedPage, resetScrollWindowInFlightState],
+  );
+
+  const appendNextScrollPage = useCallback(
+    async (nextPage: number) => {
+      if (appendingPageRef.current !== null || loading) return;
+      const seq = requestSeqRef.current;
+      const reqTid = activeTidRef.current;
+      appendingPageRef.current = nextPage;
+      const targetUrl = buildNovelThreadUrl(
+        reqTid,
+        nextPage,
+        authorOnlyRef.current,
+        resolvedAuthorIdRef.current,
+      );
+      const isCached = Boolean(appStore.urlRequestCache[targetUrl]);
+      if (!isCached) {
+        setLoadingMoreBottom(true);
+      }
+      try {
+        const result = await getNovelThreadPage(
+          reqTid,
+          nextPage,
+          authorOnlyRef.current,
+          resolvedAuthorIdRef.current,
+        );
+        if (seq !== requestSeqRef.current || activeTidRef.current !== reqTid) return;
+        applyLoadedPage(result, authorOnlyRef.current, 'append');
+      } catch {
+        // Silent; user can retry via scroll or footer button
+      } finally {
+        if (seq === requestSeqRef.current && appendingPageRef.current === nextPage) {
+          appendingPageRef.current = null;
+        }
+        if (seq === requestSeqRef.current && activeTidRef.current === reqTid) {
+          setLoadingMoreBottom(false);
+        }
+      }
+    },
+    [loading, applyLoadedPage],
+  );
+
+  const prependPrevScrollPage = useCallback(
+    async (prevPage: number) => {
+      if (prevPage < 1 || prependingPageRef.current !== null || loading) return;
+      const seq = requestSeqRef.current;
+      const reqTid = activeTidRef.current;
+      prependingPageRef.current = prevPage;
+      setLoadingMoreTop(true);
+      try {
+        const result = await getNovelThreadPage(
+          reqTid,
+          prevPage,
+          authorOnlyRef.current,
+          resolvedAuthorIdRef.current,
+        );
+        if (seq !== requestSeqRef.current || activeTidRef.current !== reqTid) return;
+        applyLoadedPage(result, authorOnlyRef.current, 'prepend');
+      } catch (err) {
+        if (seq === requestSeqRef.current && activeTidRef.current === reqTid) {
+          Toast.show(`加载上一页失败：${err instanceof Error ? err.message : '请重试'}`, {
+            position: 0,
+          });
+        }
+      } finally {
+        if (seq === requestSeqRef.current && prependingPageRef.current === prevPage) {
+          prependingPageRef.current = null;
+        }
+        if (seq === requestSeqRef.current && activeTidRef.current === reqTid) {
+          setLoadingMoreTop(false);
+        }
+      }
+    },
+    [loading, applyLoadedPage],
   );
 
   // Initial load on mount (and reset per-thread refs if tid changes)
@@ -427,13 +661,16 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     requestSeqRef.current += 1;
     opScanSeqRef.current += 1;
     opPagesMapRef.current = new Map();
-    hasAutoScrolledFullOpRef.current = false;
+    userInteractedTocRef.current = false;
+    setScrollSegments([]);
+    scrollSegmentsRef.current = [];
     setThreadTocEntries([]);
     setTocLoading(false);
     setOpMeta(null);
     setOpMetaLoading(false);
     setOpOrdinalInput('');
     setTocScrollActivePid(null);
+    setActiveFloorLabel(null);
     setShowAllFloors(false);
     setChapterQuery('');
     setTocDescending(false);
@@ -486,35 +723,63 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     return parsedPage.posts.map((post) => convertNovelPost(post, scriptConversion));
   }, [parsedPage, scriptConversion]);
 
+  const scrollDisplaySegments = useMemo(() => {
+    return scrollSegments.map((seg) => ({
+      page: seg.page,
+      parsed: seg.parsed,
+      posts: seg.parsed.posts.map((post) => convertNovelPost(post, scriptConversion)),
+    }));
+  }, [scrollSegments, scriptConversion]);
+
   const effectiveViewportWidth = pagedViewport.width > 0 ? pagedViewport.width : windowWidth;
   const effectiveViewportHeight =
     pagedViewport.height > 0 ? pagedViewport.height : Math.max(320, windowHeight - 90);
 
+  const isTwoPageSpread = Boolean(
+    readerConfig.desktopTwoPage &&
+      effectiveViewportWidth >= 1180 &&
+      readerConfig.readMode === 'paged',
+  );
+
+  const pagedColumnWidth = useMemo(() => {
+    if (isTwoPageSpread) {
+      return Math.max(320, Math.min(desktopMaxWidth, Math.floor((effectiveViewportWidth - 88) / 2)));
+    }
+    if (isDesktopLayout) {
+      return Math.min(effectiveViewportWidth, desktopMaxWidth);
+    }
+    return effectiveViewportWidth;
+  }, [isTwoPageSpread, isDesktopLayout, effectiveViewportWidth, desktopMaxWidth]);
+
   const firstSliceHeaderHeight = useMemo(() => {
+    if (readerConfig.readMode === 'scroll') {
+      return 0;
+    }
     const firstNonEmptyPost = displayPosts.find(
       (p) => p.blocks && p.blocks.length > 0,
     );
     const firstTitle =
       firstNonEmptyPost?.chapterTitle ||
       convertChinese(parsedPage?.title || paramTitle || `主题 ${tid}`, scriptConversion);
-    const usableW = Math.max(160, effectiveViewportWidth - readerConfig.horizontalPadding * 2);
+    const usableW = Math.max(160, pagedColumnWidth - readerConfig.horizontalPadding * 2);
     const lines = wrapTextToVisualLines(firstTitle, usableW, 13, 0, 1.06);
     const titleLines = Math.max(1, Math.min(2, lines.length));
     // titleLines * ~19 + gap(4) + metaLine(16) + paddingBottom(8) + marginBottom(12)
     return titleLines * 19 + 40;
   }, [
+    readerConfig.readMode,
     displayPosts,
     parsedPage?.title,
     paramTitle,
     tid,
     scriptConversion,
-    effectiveViewportWidth,
+    pagedColumnWidth,
     readerConfig.horizontalPadding,
   ]);
 
   const paginationLayout = useMemo(
     () => ({
-      contentWidth: Math.max(160, effectiveViewportWidth - readerConfig.horizontalPadding * 2),
+      contentWidth: Math.max(160, pagedColumnWidth - readerConfig.horizontalPadding * 2),
       contentHeight: Math.max(
         200,
         effectiveViewportHeight - PAGED_PADDING_TOP - PAGED_PADDING_BOTTOM,
@@ -526,7 +791,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       firstSliceHeaderHeight,
     }),
     [
-      effectiveViewportWidth,
+      pagedColumnWidth,
       effectiveViewportHeight,
       readerConfig.horizontalPadding,
       readerConfig.fontSize,
@@ -537,12 +802,13 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     ],
   );
 
+  // R3: Skip paginateNovelBlocks completely in scroll mode
   const slices: NovelPagedSlice[] = useMemo(() => {
-    if (displayPosts.length === 0) {
+    if (readerConfig.readMode === 'scroll' || displayPosts.length === 0) {
       return [];
     }
     return paginateNovelBlocks(displayPosts, { layout: paginationLayout });
-  }, [displayPosts, paginationLayout]);
+  }, [readerConfig.readMode, displayPosts, paginationLayout]);
 
   // Clamp pagedSliceIndex, jump to pending pid / last slice after parsedPage loads, and persist progress
   useEffect(() => {
@@ -571,7 +837,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       pagedAnchorRef.current = nextAnchor ? { pageKey: curPageKey, anchor: nextAnchor } : null;
     } else if (pendingJumpToLastSliceRef.current) {
       pendingJumpToLastSliceRef.current = false;
-      resolvedIdx = maxIdx;
+      resolvedIdx = isTwoPageSpread && maxIdx % 2 === 1 ? Math.max(0, maxIdx - 1) : maxIdx;
       pagedSliceIndexRef.current = resolvedIdx;
       setPagedSliceIndex(resolvedIdx);
       const nextAnchor = getSliceAnchor(slices, resolvedIdx);
@@ -602,7 +868,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     }
 
     if (jumpPid && readerConfig.readMode === 'scroll') {
-      const measuredY = postOffsetsRef.current[jumpPid];
+      const measuredY = getPostScrollY(jumpPid);
       if (typeof measuredY === 'number') {
         pendingJumpPidRef.current = null;
         scrollViewRef.current?.scrollTo({ y: measuredY, animated: true });
@@ -610,11 +876,16 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     }
 
     const m = scrollMetricsRef.current;
-    const scrollable = Math.max(1, m.contentHeight - m.layoutHeight);
-    const computedRatio =
-      m.contentHeight > m.layoutHeight
-        ? Math.max(0, Math.min(1, m.offsetY / scrollable))
-        : 0;
+    const activePg = parsedPage.currentPage;
+    const activePageY = pageOffsetsRef.current[activePg];
+    const activePageH = pageHeightsRef.current[activePg];
+    let computedRatio = 0;
+    if (typeof activePageY === 'number' && typeof activePageH === 'number' && activePageH > 0) {
+      computedRatio = Math.max(0, Math.min(1, (m.offsetY - activePageY) / Math.max(1, activePageH)));
+    } else if (m.contentHeight > m.layoutHeight) {
+      const scrollable = Math.max(1, m.contentHeight - m.layoutHeight);
+      computedRatio = Math.max(0, Math.min(1, m.offsetY / scrollable));
+    }
     const scrollRatioToSave =
       pendingScrollRatioRef.current !== null ? pendingScrollRatioRef.current : computedRatio;
 
@@ -647,7 +918,44 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         authorId: parsedPage.authorId || resolvedAuthorId || paramAuthorId,
       },
     );
-  }, [slices, parsedPage, readerConfig.readMode, tid, paramTitle, paramAuthorName, paramFid, resolvedAuthorId, paramAuthorId]);
+  }, [
+    slices,
+    parsedPage,
+    readerConfig.readMode,
+    isTwoPageSpread,
+    tid,
+    paramTitle,
+    paramAuthorName,
+    paramFid,
+    resolvedAuthorId,
+    paramAuthorId,
+    getPostScrollY,
+  ]);
+
+  // Fallback scroll compensation if top trim happened with measured height and onContentSizeChange didn't run
+  useLayoutEffect(() => {
+    const comp = pendingScrollCompRef.current;
+    if (!comp || comp.type !== 'trimTop' || comp.removedHeight <= 0) {
+      return;
+    }
+    const rafId =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => {
+            if (pendingScrollCompRef.current === comp) {
+              pendingScrollCompRef.current = null;
+              const nextY = Math.max(0, comp.baseScrollY - comp.removedHeight);
+              lastScrollYRef.current = nextY;
+              scrollMetricsRef.current.offsetY = nextY;
+              scrollViewRef.current?.scrollTo({ y: nextY, animated: false });
+            }
+          })
+        : null;
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [scrollSegments]);
 
   // Restore scroll position once after content renders (never fight user dragging or image loads)
   const tryRestoreScroll = useCallback(() => {
@@ -664,6 +972,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       const targetY = Math.round(targetRatio * (contentHeight - layoutHeight));
       hasRestoredScrollRef.current = true;
       pendingScrollRatioRef.current = null;
+      lastScrollYRef.current = targetY;
       scrollViewRef.current?.scrollTo({ y: targetY, animated: false });
     }
   }, [readerConfig.readMode, loading]);
@@ -671,6 +980,30 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   const handleContentSizeChange = useCallback(
     (_w: number, h: number) => {
       scrollMetricsRef.current.contentHeight = h;
+      const comp = pendingScrollCompRef.current;
+      if (comp) {
+        pendingScrollCompRef.current = null;
+        if (comp.type === 'trimTop') {
+          const delta =
+            comp.removedHeight > 0
+              ? comp.removedHeight
+              : Math.max(0, comp.prevContentHeight - h);
+          if (delta > 0) {
+            const nextY = Math.max(0, comp.baseScrollY - delta);
+            lastScrollYRef.current = nextY;
+            scrollMetricsRef.current.offsetY = nextY;
+            scrollViewRef.current?.scrollTo({ y: nextY, animated: false });
+          }
+        } else if (comp.type === 'prependTop') {
+          const addedHeight = Math.max(0, h - comp.prevContentHeight);
+          if (addedHeight > 0) {
+            const nextY = comp.baseScrollY + addedHeight;
+            lastScrollYRef.current = nextY;
+            scrollMetricsRef.current.offsetY = nextY;
+            scrollViewRef.current?.scrollTo({ y: nextY, animated: false });
+          }
+        }
+      }
       tryRestoreScroll();
     },
     [tryRestoreScroll],
@@ -689,17 +1022,93 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     hasRestoredScrollRef.current = true;
     pendingScrollRatioRef.current = null;
     pendingJumpPidRef.current = null;
-    lastActiveScrollPidRef.current = null;
   }, []);
 
-  const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-    scrollMetricsRef.current = {
-      offsetY: contentOffset.y,
-      contentHeight: contentSize.height,
-      layoutHeight: layoutMeasurement.height,
-    };
-  }, []);
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      const metrics = {
+        offsetY: contentOffset.y,
+        contentHeight: contentSize.height,
+        layoutHeight: layoutMeasurement.height,
+      };
+      scrollMetricsRef.current = metrics;
+      lastScrollYRef.current = contentOffset.y;
+
+      if (readerConfig.readMode !== 'scroll') {
+        return;
+      }
+
+      const segs = scrollSegmentsRef.current;
+      if (segs.length === 0) {
+        return;
+      }
+
+      const pageOffsets = segs.map((s) => ({
+        page: s.page,
+        y: pageOffsetsRef.current[s.page] ?? 0,
+      }));
+      const activePage = resolveActiveScrollPage(pageOffsets, contentOffset.y, 120);
+      const activeSeg = segs.find((s) => s.page === activePage) || segs[0];
+
+      if (activePage !== currentPageRef.current) {
+        currentPageRef.current = activePage;
+        setCurrentPage(activePage);
+        if (activeSeg) {
+          setParsedPage(activeSeg.parsed);
+        }
+      }
+
+      const probeY = contentOffset.y + 120;
+      let candidatePid: string | null = null;
+      let candidateFloor: string | null = null;
+      for (const seg of segs) {
+        const segY = pageOffsetsRef.current[seg.page] ?? 0;
+        for (const p of seg.parsed.posts) {
+          const rel = postRelOffsetsRef.current[p.pid];
+          const absY = rel ? segY + rel.y : segY;
+          if (absY <= probeY || !candidatePid) {
+            candidatePid = p.pid;
+            candidateFloor = p.floorLabel;
+          }
+        }
+      }
+      if (candidatePid && candidatePid !== lastActiveScrollPidRef.current) {
+        lastActiveScrollPidRef.current = candidatePid;
+        setTocScrollActivePid(candidatePid);
+        setActiveFloorLabel(candidateFloor);
+      }
+
+      const lastLoadedPage = segs[segs.length - 1].page;
+      const knownMaxPage = Math.max(
+        parsedPageRef.current?.maxPage || 1,
+        ...segs.map((s) => s.parsed.maxPage || 1),
+      );
+
+      if (lastLoadedPage < knownMaxPage) {
+        const nextPage = lastLoadedPage + 1;
+        if (
+          shouldTriggerScrollPrefetch(metrics, 1200) &&
+          !prefetchedPagesRef.current.has(nextPage)
+        ) {
+          prefetchedPagesRef.current.add(nextPage);
+          prefetchNovelThreadPage(
+            activeTidRef.current,
+            nextPage,
+            authorOnlyRef.current,
+            resolvedAuthorIdRef.current,
+          );
+        }
+        if (
+          shouldTriggerScrollAppend(metrics, 450) &&
+          appendingPageRef.current === null
+        ) {
+          appendNextScrollPage(nextPage);
+        }
+      }
+    },
+    [readerConfig.readMode, appendNextScrollPage],
+  );
 
   const handleScrollEnd = useCallback(() => {
     isDraggingRef.current = false;
@@ -724,6 +1133,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       pendingJumpToLastSliceRef.current = Boolean(opts?.jumpToLastSlice);
       pendingScrollRatioRef.current = 0;
       scrollMetricsRef.current.offsetY = 0;
+      lastScrollYRef.current = 0;
       if (!opts?.jumpToLastSlice) {
         pagedSliceIndexRef.current = 0;
         setPagedSliceIndex(0);
@@ -740,6 +1150,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     authorOnlyRef.current = next;
     setAuthorOnly(next);
     setCurrentPage(1);
+    currentPageRef.current = 1;
     pagedSliceIndexRef.current = 0;
     setPagedSliceIndex(0);
     pagedAnchorRef.current = null;
@@ -747,6 +1158,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     pendingJumpToLastSliceRef.current = false;
     pendingScrollRatioRef.current = 0;
     scrollMetricsRef.current.offsetY = 0;
+    lastScrollYRef.current = 0;
     scrollViewRef.current?.scrollTo({ y: 0, animated: false });
     saveNovelReadProgress({
       tid,
@@ -777,9 +1189,10 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
 
   const handlePrevPaged = useCallback((): boolean => {
     if (loading) return false;
+    const step = isTwoPageSpread ? 2 : 1;
     const curIdx = pagedSliceIndexRef.current;
     if (curIdx > 0) {
-      const nextIdx = curIdx - 1;
+      const nextIdx = Math.max(0, curIdx - step);
       pagedSliceIndexRef.current = nextIdx;
       setPagedSliceIndex(nextIdx);
       const nextAnchor = getSliceAnchor(slices, nextIdx);
@@ -798,14 +1211,15 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       Toast.show('已经是第一页了', { position: 0 });
       return false;
     }
-  }, [loading, tid, currentPage, slices, parsedPage?.currentPage, parsedPage?.posts, persistProgress, goToForumPage]);
+  }, [loading, isTwoPageSpread, tid, currentPage, slices, parsedPage?.currentPage, parsedPage?.posts, persistProgress, goToForumPage]);
 
   const handleNextPaged = useCallback((): boolean => {
     if (loading) return false;
+    const step = isTwoPageSpread ? 2 : 1;
     const maxP = parsedPage?.maxPage || 1;
     const curIdx = pagedSliceIndexRef.current;
-    if (curIdx < slices.length - 1) {
-      const nextIdx = curIdx + 1;
+    if (curIdx + step < slices.length) {
+      const nextIdx = curIdx + step;
       pagedSliceIndexRef.current = nextIdx;
       setPagedSliceIndex(nextIdx);
       const nextAnchor = getSliceAnchor(slices, nextIdx);
@@ -824,7 +1238,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       Toast.show('已经是最后一页了', { position: 0 });
       return false;
     }
-  }, [loading, tid, slices, currentPage, parsedPage?.currentPage, parsedPage?.maxPage, parsedPage?.posts, persistProgress, goToForumPage]);
+  }, [loading, isTwoPageSpread, tid, slices, currentPage, parsedPage?.currentPage, parsedPage?.maxPage, parsedPage?.posts, persistProgress, goToForumPage]);
 
   const handleVolumePrev = useCallback(() => {
     if (readerConfig.readMode === 'paged') {
@@ -837,8 +1251,9 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     }
     const { offsetY, layoutHeight } = scrollMetricsRef.current;
     if (offsetY <= 10) {
-      if (currentPage > 1) {
-        goToForumPage(currentPage - 1);
+      const firstPage = scrollSegmentsRef.current[0]?.page ?? currentPage;
+      if (firstPage > 1) {
+        prependPrevScrollPage(firstPage - 1);
       } else {
         Toast.show('已经在顶部', { position: 0 });
       }
@@ -846,7 +1261,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       const nextY = Math.max(0, offsetY - Math.max(200, layoutHeight * 0.8));
       scrollViewRef.current?.scrollTo({ y: nextY, animated: true });
     }
-  }, [readerConfig.readMode, handlePrevPaged, currentPage, goToForumPage]);
+  }, [readerConfig.readMode, handlePrevPaged, currentPage, prependPrevScrollPage]);
 
   const handleVolumeNext = useCallback(() => {
     if (readerConfig.readMode === 'paged') {
@@ -860,8 +1275,9 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     const { offsetY, contentHeight, layoutHeight } = scrollMetricsRef.current;
     const maxY = Math.max(0, contentHeight - layoutHeight);
     if (offsetY >= maxY - 10) {
-      if (currentPage < (parsedPage?.maxPage || 1)) {
-        goToForumPage(currentPage + 1);
+      const lastPage = scrollSegmentsRef.current[scrollSegmentsRef.current.length - 1]?.page ?? currentPage;
+      if (lastPage < (parsedPage?.maxPage || 1)) {
+        appendNextScrollPage(lastPage + 1);
       } else {
         Toast.show('已到本页末尾', { position: 0 });
       }
@@ -869,16 +1285,16 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       const nextY = Math.min(maxY, offsetY + Math.max(200, layoutHeight * 0.8));
       scrollViewRef.current?.scrollTo({ y: nextY, animated: true });
     }
-  }, [readerConfig.readMode, handleNextPaged, currentPage, parsedPage?.maxPage, goToForumPage]);
+  }, [readerConfig.readMode, handleNextPaged, currentPage, parsedPage?.maxPage, appendNextScrollPage]);
 
   const volumePrevRef = useRef(handleVolumePrev);
   const volumeNextRef = useRef(handleVolumeNext);
   volumePrevRef.current = handleVolumePrev;
   volumeNextRef.current = handleVolumeNext;
 
-  // Volume key paging when volPaging is enabled and screen is focused
+  // Volume key paging when volPaging is enabled and screen is focused (native only)
   useEffect(() => {
-    if (!snap.config.volPaging || !isFocused) {
+    if (Platform.OS === 'web' || !snap.config.volPaging || !isFocused) {
       return;
     }
     let subscription: { remove: () => void } | undefined;
@@ -903,6 +1319,32 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       subscription?.remove();
     };
   }, [snap.config.volPaging, isFocused]);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    const bridge = getDesktopBridge();
+    if (bridge) {
+      try {
+        const next = await bridge.windowControls.toggleFullscreen();
+        setIsFullscreen(Boolean(next));
+        return;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement?.requestFullscreen?.();
+          setIsFullscreen(true);
+        } else {
+          await document.exitFullscreen?.();
+          setIsFullscreen(false);
+        }
+      } catch {
+        // Ignore fullscreen rejection
+      }
+    }
+  }, []);
 
   const toggleSpoiler = useCallback((key: string) => {
     setRevealedSpoilers((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -1027,14 +1469,24 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
           );
         }
 
-        case 'image':
+        case 'image': {
+          const colTargetWidth = isDesktopLayout
+            ? Math.min(effectiveViewportWidth, isTwoPageSpread ? pagedColumnWidth : desktopMaxWidth)
+            : effectiveViewportWidth;
+          const effectiveImgPad = isDesktopLayout
+            ? Math.max(
+                readerConfig.horizontalPadding,
+                Math.round((windowWidth - (colTargetWidth - readerConfig.horizontalPadding * 2)) / 2),
+              )
+            : readerConfig.horizontalPadding;
           return (
             <NovelInlineImage
               key={key}
               url={block.url}
-              horizontalPadding={readerConfig.horizontalPadding}
+              horizontalPadding={effectiveImgPad}
             />
           );
+        }
 
         case 'divider': {
           const sepVert = Math.max(6, Math.round(readerConfig.paragraphSpacing * 0.5));
@@ -1083,7 +1535,18 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
           return null;
       }
     },
-    [readerConfig, colors, revealedSpoilers, toggleSpoiler],
+    [
+      readerConfig,
+      colors,
+      revealedSpoilers,
+      toggleSpoiler,
+      isDesktopLayout,
+      effectiveViewportWidth,
+      isTwoPageSpread,
+      pagedColumnWidth,
+      desktopMaxWidth,
+      windowWidth,
+    ],
   );
 
   const handleCycleScriptConversion = useCallback(() => {
@@ -1097,20 +1560,38 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     const hasExplicitToc = threadTocEntries.length > 0;
     const curMaxPage = parsedPage?.maxPage || 1;
     const curPostsLen = parsedPage?.posts.length || 0;
-    if (readerConfig.readMode === 'scroll' && parsedPage && parsedPage.posts.length > 0) {
+    if (readerConfig.readMode === 'scroll') {
+      const segs = scrollSegmentsRef.current;
       let activePid = lastActiveScrollPidRef.current;
-      if (!activePid) {
-        const threshold = scrollMetricsRef.current.offsetY + 60;
-        let candidate: string | null = null;
-        for (const p of parsedPage.posts) {
-          const y = postOffsetsRef.current[p.pid];
-          if (typeof y === 'number' && y <= threshold) {
-            candidate = p.pid;
+      let activeFloor: string | null = null;
+      if (!activePid && segs.length > 0) {
+        const threshold = scrollMetricsRef.current.offsetY + 120;
+        let candidatePid: string | null = null;
+        let candidateFloor: string | null = null;
+        for (const seg of segs) {
+          for (const p of seg.parsed.posts) {
+            const y = getPostScrollY(p.pid);
+            if ((typeof y === 'number' && y <= threshold) || !candidatePid) {
+              candidatePid = p.pid;
+              candidateFloor = p.floorLabel;
+            }
           }
         }
-        activePid = candidate || parsedPage.posts[0].pid;
+        activePid = candidatePid || segs[0].parsed.posts[0]?.pid || null;
+        activeFloor = candidateFloor || segs[0].parsed.posts[0]?.floorLabel || null;
+      } else if (activePid && segs.length > 0) {
+        for (const seg of segs) {
+          const matched = seg.parsed.posts.find((p) => p.pid === activePid);
+          if (matched) {
+            activeFloor = matched.floorLabel;
+            break;
+          }
+        }
       }
       setTocScrollActivePid(activePid);
+      if (activeFloor) {
+        setActiveFloorLabel(activeFloor);
+      }
     } else {
       setTocScrollActivePid(null);
     }
@@ -1118,7 +1599,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     setChapterQuery('');
     setOpTocQuery('');
     setOpOrdinalInput('');
-    hasAutoScrolledFullOpRef.current = false;
+    userInteractedTocRef.current = false;
     setActivePanel('toc');
 
     const applyPage1OpMeta = (p1: ParsedNovelThreadPage) => {
@@ -1271,11 +1752,14 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     opMetaLoading,
     tid,
     resolvedAuthorId,
+    getPostScrollY,
   ]);
 
   const handleJumpToPost = useCallback(
     (post: NovelPost, postIdx: number) => {
-      setActivePanel('none');
+      if (!isWideDesktop) {
+        setActivePanel('none');
+      }
       setHudVisible(false);
 
       if (readerConfig.readMode === 'paged') {
@@ -1283,14 +1767,16 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
           (s) => s.postPid === post.pid || Boolean(s.postPids?.includes(post.pid)),
         );
         if (targetSliceIdx >= 0) {
-          pagedSliceIndexRef.current = targetSliceIdx;
-          setPagedSliceIndex(targetSliceIdx);
-          const nextAnchor = getSliceAnchor(slices, targetSliceIdx);
+          const snappedIdx =
+            isTwoPageSpread && targetSliceIdx % 2 === 1 ? targetSliceIdx - 1 : targetSliceIdx;
+          pagedSliceIndexRef.current = snappedIdx;
+          setPagedSliceIndex(snappedIdx);
+          const nextAnchor = getSliceAnchor(slices, snappedIdx);
           const curPageKey = `${tid}-${parsedPage?.currentPage ?? currentPage}-${authorOnlyRef.current}`;
           pagedAnchorRef.current = nextAnchor ? { pageKey: curPageKey, anchor: nextAnchor } : null;
           const rawChapter = parsedPage?.posts.find((p) => p.pid === post.pid)?.chapterTitle;
           persistProgress({
-            pagedSliceIndex: targetSliceIdx,
+            pagedSliceIndex: snappedIdx,
             chapterTitle: rawChapter,
           });
         }
@@ -1298,27 +1784,55 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       }
 
       lastActiveScrollPidRef.current = post.pid;
-      const y = postOffsetsRef.current[post.pid];
+      setTocScrollActivePid(post.pid);
+      setActiveFloorLabel(post.floorLabel || null);
+      const y = getPostScrollY(post.pid);
       if (typeof y === 'number') {
         scrollViewRef.current?.scrollTo({ y, animated: true });
       } else if (postIdx === 0) {
         scrollViewRef.current?.scrollTo({ y: 0, animated: true });
       }
     },
-    [readerConfig.readMode, tid, currentPage, slices, parsedPage?.currentPage, parsedPage?.posts, persistProgress],
+    [
+      isWideDesktop,
+      readerConfig.readMode,
+      isTwoPageSpread,
+      tid,
+      currentPage,
+      slices,
+      parsedPage?.currentPage,
+      parsedPage?.posts,
+      persistProgress,
+      getPostScrollY,
+    ],
   );
 
   const handleSelectTocEntry = useCallback(
     async (entry: NovelTocEntry) => {
-      setActivePanel('none');
+      if (!isWideDesktop) {
+        setActivePanel('none');
+      }
       setHudVisible(false);
 
-      // Case 1: Target pid is already on the currently rendered page
-      if (entry.pid && parsedPage) {
-        const localIdx = parsedPage.posts.findIndex((p) => p.pid === entry.pid);
-        if (localIdx >= 0) {
-          handleJumpToPost(parsedPage.posts[localIdx], localIdx);
-          return;
+      // Case 1: Target pid is already in the currently rendered page / scroll window
+      if (entry.pid) {
+        if (readerConfig.readMode === 'scroll') {
+          for (const seg of scrollSegmentsRef.current) {
+            const localIdx = seg.parsed.posts.findIndex((p) => p.pid === entry.pid);
+            if (localIdx >= 0) {
+              setParsedPage(seg.parsed);
+              currentPageRef.current = seg.page;
+              setCurrentPage(seg.page);
+              handleJumpToPost(seg.parsed.posts[localIdx], localIdx);
+              return;
+            }
+          }
+        } else if (parsedPage) {
+          const localIdx = parsedPage.posts.findIndex((p) => p.pid === entry.pid);
+          if (localIdx >= 0) {
+            handleJumpToPost(parsedPage.posts[localIdx], localIdx);
+            return;
+          }
         }
       }
 
@@ -1329,6 +1843,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         pendingJumpToLastSliceRef.current = false;
         pendingScrollRatioRef.current = 0;
         scrollMetricsRef.current.offsetY = 0;
+        lastScrollYRef.current = 0;
         pagedAnchorRef.current = null;
         if (!authorOnlyRef.current) {
           authorOnlyRef.current = true;
@@ -1358,9 +1873,13 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       const jumpUrl = entry.targetUrl || (entry.pid ? buildFindPostUrl(tid, entry.pid) : '');
       if (jumpUrl) {
         const seq = ++requestSeqRef.current;
+        resetScrollWindowInFlightState();
         setLoading(true);
         setErrorMsg(null);
         postOffsetsRef.current = {};
+        postRelOffsetsRef.current = {};
+        pageOffsetsRef.current = {};
+        pageHeightsRef.current = {};
         setRevealedSpoilers({});
         hasRestoredScrollRef.current = false;
         pendingScrollRatioRef.current = 0;
@@ -1416,7 +1935,18 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       // Case 5: Plain-text entry without resolvable floor/page target
       Toast.show('该目录项缺少可跳转楼层或页码，请手动翻页查找', { position: 0 });
     },
-    [parsedPage, handleJumpToPost, tid, resolvedAuthorId, applyLoadedPage, goToForumPage, loadThreadPage],
+    [
+      isWideDesktop,
+      readerConfig.readMode,
+      parsedPage,
+      handleJumpToPost,
+      tid,
+      resolvedAuthorId,
+      applyLoadedPage,
+      goToForumPage,
+      loadThreadPage,
+      resetScrollWindowInFlightState,
+    ],
   );
 
   const scanFullOpDirectory = useCallback(
@@ -1699,6 +2229,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       }
 
       const seq = ++requestSeqRef.current;
+      resetScrollWindowInFlightState();
       setLoading(true);
       setErrorMsg(null);
       try {
@@ -1727,6 +2258,9 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
 
         const wasAllReplies = !authorOnlyRef.current;
         postOffsetsRef.current = {};
+        postRelOffsetsRef.current = {};
+        pageOffsetsRef.current = {};
+        pageHeightsRef.current = {};
         lastActiveScrollPidRef.current = targetPost.pid;
         setRevealedSpoilers({});
         hasRestoredScrollRef.current = false;
@@ -1753,7 +2287,16 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         }
       }
     },
-    [ensureOpMeta, parsedPage, tid, resolvedAuthorId, handleJumpToPost, applyLoadedPage, updateOpMetaFromPage],
+    [
+      ensureOpMeta,
+      parsedPage,
+      tid,
+      resolvedAuthorId,
+      handleJumpToPost,
+      applyLoadedPage,
+      updateOpMetaFromPage,
+      resetScrollWindowInFlightState,
+    ],
   );
 
   const handleJumpToLatestOpPost = useCallback(async () => {
@@ -1776,6 +2319,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     }
 
     const seq = ++requestSeqRef.current;
+    resetScrollWindowInFlightState();
     setLoading(true);
     setErrorMsg(null);
     try {
@@ -1802,6 +2346,9 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       }
       const wasAllReplies = !authorOnlyRef.current;
       postOffsetsRef.current = {};
+      postRelOffsetsRef.current = {};
+      pageOffsetsRef.current = {};
+      pageHeightsRef.current = {};
       lastActiveScrollPidRef.current = targetPost.pid;
       setRevealedSpoilers({});
       hasRestoredScrollRef.current = false;
@@ -1826,7 +2373,16 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         setLoading(false);
       }
     }
-  }, [ensureOpMeta, parsedPage, tid, resolvedAuthorId, handleJumpToPost, applyLoadedPage, updateOpMetaFromPage]);
+  }, [
+    ensureOpMeta,
+    parsedPage,
+    tid,
+    resolvedAuthorId,
+    handleJumpToPost,
+    applyLoadedPage,
+    updateOpMetaFromPage,
+    resetScrollWindowInFlightState,
+  ]);
 
   const handleSubmitOpOrdinalJump = useCallback(() => {
     const ordinal = parseOpPostOrdinalQuery(opOrdinalInput);
@@ -1914,27 +2470,18 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     (readerConfig.readMode === 'paged' ? slices[pagedSliceIndex]?.postPid : tocScrollActivePid) ||
     null;
 
-  const handleLocateCurrentChapterInToc = useCallback(() => {
-    let idx = currentActiveOpPid
-      ? displayedTocEntries.findIndex((item) => item.entry.pid === currentActiveOpPid)
-      : -1;
-    if (idx < 0) {
-      idx = displayedTocEntries.findIndex(
-        (item) =>
-          (item.entry.pid && currentPagePidSet.has(item.entry.pid)) ||
-          (item.entry.page && item.entry.page === currentPage),
-      );
-    }
-    if (idx < 0) {
-      Toast.show('当前页暂无对应目录项，可切换「贴主楼层」或按章号直达', { position: 0 });
-      return;
-    }
-    try {
-      tocListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.3 });
-    } catch {
-      tocListRef.current?.scrollToOffset({ offset: Math.max(0, idx * 48), animated: true });
-    }
-  }, [displayedTocEntries, currentActiveOpPid, currentPagePidSet, currentPage]);
+  const fallbackFloorEntriesRaw =
+    showAllFloors && !authorOnly ? allFloorEntries : opFloorEntries;
+
+  const fallbackFloorItems: IndexedTocEntry[] = useMemo(
+    () =>
+      fallbackFloorEntriesRaw.map((entry, idx) => ({
+        entry,
+        chapterNumber: idx + 1,
+        rawTitle: entry.title,
+      })),
+    [fallbackFloorEntriesRaw],
+  );
 
   const rawDisplayTitle = parsedPage?.title || paramTitle || `主题 ${tid}`;
   const displayTitle = useMemo(
@@ -1951,6 +2498,26 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   );
   const maxPage = parsedPage?.maxPage || 1;
   const activeSlice = slices[pagedSliceIndex];
+
+  const effectiveActiveFloorLabel = useMemo(() => {
+    if (readerConfig.readMode === 'paged') {
+      return (
+        activeSlice?.floorLabel ||
+        parsedPage?.posts.find((p) => p.pid === activeSlice?.postPid)?.floorLabel ||
+        null
+      );
+    }
+    return activeFloorLabel || parsedPage?.posts[0]?.floorLabel || null;
+  }, [readerConfig.readMode, activeSlice, parsedPage, activeFloorLabel]);
+
+  const tocPositionCtx = useMemo(
+    () => ({
+      activePid: currentActiveOpPid,
+      currentPage,
+      activeFloorLabel: effectiveActiveFloorLabel,
+    }),
+    [currentActiveOpPid, currentPage, effectiveActiveFloorLabel],
+  );
 
   const effectiveOpMeta: OpPostPaginationMeta | null = useMemo(() => {
     if (opMeta && opMeta.postsPerPage > 0) {
@@ -1985,6 +2552,45 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     () => filterAndOrderTocEntries(displayFullOpEntries, opTocQuery, opTocDescending, rawFullOpTitles),
     [displayFullOpEntries, opTocQuery, opTocDescending, rawFullOpTitles],
   );
+
+  const scrollListToTocIndex = useCallback(
+    (
+      listRef: React.RefObject<FlatList<IndexedTocEntry> | null>,
+      items: IndexedTocEntry[],
+      animated: boolean = false,
+    ) => {
+      if (items.length === 0) return;
+      const idx = resolveActiveTocIndex(items, tocPositionCtx);
+      if (idx < 0 || idx >= items.length) return;
+      const runScroll = () => {
+        const list = listRef.current;
+        if (!list) return;
+        try {
+          list.scrollToIndex({ index: idx, animated, viewPosition: 0.35 });
+        } catch {
+          list.scrollToOffset({
+            offset: Math.max(0, idx * TOC_ROW_HEIGHT - TOC_ROW_HEIGHT * 2),
+            animated,
+          });
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(runScroll);
+      } else {
+        setTimeout(runScroll, 0);
+      }
+    },
+    [tocPositionCtx],
+  );
+
+  const handleLocateCurrentChapterInToc = useCallback(() => {
+    if (displayedTocEntries.length === 0) {
+      Toast.show('当前页暂无对应目录项，可切换「贴主楼层」或按章号直达', { position: 0 });
+      return;
+    }
+    userInteractedTocRef.current = false;
+    scrollListToTocIndex(tocListRef, displayedTocEntries, true);
+  }, [displayedTocEntries, scrollListToTocIndex]);
 
   const handleSubmitFullOpJump = useCallback(() => {
     const trimmed = opTocQuery.trim();
@@ -2021,47 +2627,236 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
   ]);
 
   const handleLocateCurrentInFullOp = useCallback(() => {
-    const idx = displayedFullOpEntries.findIndex(
-      (item) => currentActiveOpPid && item.entry.pid === currentActiveOpPid,
-    );
-    if (idx < 0) {
+    if (displayedFullOpEntries.length === 0) {
       Toast.show(
         fullOpScanLoading ? '正在汇总全楼目录，请稍候...' : '未在当前筛选结果中找到正在阅读的楼层',
         { position: 0 },
       );
       return;
     }
-    try {
-      fullOpListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.35 });
-    } catch {
-      fullOpListRef.current?.scrollToOffset({ offset: Math.max(0, idx * 54), animated: true });
-    }
-  }, [displayedFullOpEntries, currentActiveOpPid, fullOpScanLoading]);
+    userInteractedTocRef.current = false;
+    scrollListToTocIndex(fullOpListRef, displayedFullOpEntries, true);
+  }, [displayedFullOpEntries, fullOpScanLoading, scrollListToTocIndex]);
 
-  // Auto-scroll full-OP list once when opening modal so the currently read post is immediately visible
+  // R4: Auto-align whichever TOC view is active whenever TOC opens or async scan updates,
+  // until the user interacts (scrolls or types a search query).
   useEffect(() => {
-    if (
-      activePanel !== 'toc' ||
-      tocTab !== 'floors' ||
-      showAllFloors ||
-      hasAutoScrolledFullOpRef.current ||
-      opTocQuery.trim().length > 0 ||
-      !currentActiveOpPid
-    ) {
+    if (activePanel !== 'toc' || userInteractedTocRef.current) {
       return;
     }
-    const idx = displayedFullOpEntries.findIndex((item) => item.entry.pid === currentActiveOpPid);
-    if (idx < 0) return;
-    hasAutoScrolledFullOpRef.current = true;
-    const timer = setTimeout(() => {
-      try {
-        fullOpListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.35 });
-      } catch {
-        fullOpListRef.current?.scrollToOffset({ offset: Math.max(0, idx * 54), animated: false });
+    if (tocTab === 'directory') {
+      if (chapterQuery.trim().length > 0 || displayedTocEntries.length === 0) {
+        return;
       }
-    }, 60);
-    return () => clearTimeout(timer);
-  }, [activePanel, tocTab, showAllFloors, opTocQuery, currentActiveOpPid, displayedFullOpEntries]);
+      scrollListToTocIndex(tocListRef, displayedTocEntries, false);
+      return;
+    }
+    if (tocTab === 'floors') {
+      if (!showAllFloors && displayFullOpEntries.length > 0) {
+        if (opTocQuery.trim().length > 0 || displayedFullOpEntries.length === 0) {
+          return;
+        }
+        scrollListToTocIndex(fullOpListRef, displayedFullOpEntries, false);
+      } else if (fallbackFloorItems.length > 0) {
+        scrollListToTocIndex(fallbackFloorsListRef, fallbackFloorItems, false);
+      }
+    }
+  }, [
+    activePanel,
+    tocTab,
+    showAllFloors,
+    chapterQuery,
+    opTocQuery,
+    displayedTocEntries,
+    displayFullOpEntries.length,
+    displayedFullOpEntries,
+    fallbackFloorItems,
+    scrollListToTocIndex,
+  ]);
+
+  // Desktop keyboard shortcuts (web / Electron)
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !isFocused || typeof window === 'undefined') {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase();
+      const isInput =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      if (e.key === 'Escape') {
+        if (activePanel !== 'none') {
+          e.preventDefault();
+          setActivePanel('none');
+          return;
+        }
+        if (hudVisible) {
+          e.preventDefault();
+          setHudVisible(false);
+        }
+        return;
+      }
+
+      if (isInput) {
+        return;
+      }
+
+      const hasCtrlOrMeta = e.ctrlKey || e.metaKey;
+      if (hasCtrlOrMeta && (e.key === 'b' || e.key === 'B')) {
+        e.preventDefault();
+        if (activePanel === 'toc') {
+          setActivePanel('none');
+        } else {
+          handleOpenToc();
+        }
+        return;
+      }
+
+      if (hasCtrlOrMeta && (e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        updateNovelReaderConfig({
+          fontSize: Math.min(28, readerConfig.fontSize + 1),
+        });
+        return;
+      }
+
+      if (hasCtrlOrMeta && e.key === '-') {
+        e.preventDefault();
+        updateNovelReaderConfig({
+          fontSize: Math.max(14, readerConfig.fontSize - 1),
+        });
+        return;
+      }
+
+      if (
+        e.key === 'F11' ||
+        (!hasCtrlOrMeta && !e.altKey && !e.shiftKey && (e.key === 'f' || e.key === 'F'))
+      ) {
+        e.preventDefault();
+        handleToggleFullscreen();
+        return;
+      }
+
+      if (activePanel !== 'none' && !(isWideDesktop && activePanel === 'toc')) {
+        return;
+      }
+
+      if (readerConfig.readMode === 'paged') {
+        if (
+          e.key === 'ArrowRight' ||
+          e.key === 'PageDown' ||
+          e.key === 'ArrowDown' ||
+          (e.key === ' ' && !e.shiftKey)
+        ) {
+          e.preventDefault();
+          if (pagedTurnRef.current) {
+            pagedTurnRef.current.turnNext();
+          } else {
+            handleNextPaged();
+          }
+          return;
+        }
+        if (
+          e.key === 'ArrowLeft' ||
+          e.key === 'PageUp' ||
+          e.key === 'ArrowUp' ||
+          (e.key === ' ' && e.shiftKey)
+        ) {
+          e.preventDefault();
+          if (pagedTurnRef.current) {
+            pagedTurnRef.current.turnPrev();
+          } else {
+            handlePrevPaged();
+          }
+          return;
+        }
+        if (e.key === 'Home') {
+          e.preventDefault();
+          pagedSliceIndexRef.current = 0;
+          setPagedSliceIndex(0);
+          return;
+        }
+        if (e.key === 'End') {
+          e.preventDefault();
+          const lastIdx = Math.max(0, slices.length - 1);
+          const targetIdx = isTwoPageSpread && lastIdx % 2 === 1 ? Math.max(0, lastIdx - 1) : lastIdx;
+          pagedSliceIndexRef.current = targetIdx;
+          setPagedSliceIndex(targetIdx);
+          return;
+        }
+      } else {
+        const { offsetY, contentHeight, layoutHeight } = scrollMetricsRef.current;
+        const maxY = Math.max(0, contentHeight - layoutHeight);
+        const pageStep = Math.max(240, Math.round(layoutHeight * 0.85));
+        const lineStep = 140;
+
+        if ((e.key === ' ' && !e.shiftKey) || e.key === 'PageDown') {
+          e.preventDefault();
+          scrollViewRef.current?.scrollTo({
+            y: Math.min(maxY, offsetY + pageStep),
+            animated: true,
+          });
+          return;
+        }
+        if ((e.key === ' ' && e.shiftKey) || e.key === 'PageUp') {
+          e.preventDefault();
+          scrollViewRef.current?.scrollTo({
+            y: Math.max(0, offsetY - pageStep),
+            animated: true,
+          });
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          scrollViewRef.current?.scrollTo({
+            y: Math.min(maxY, offsetY + lineStep),
+            animated: true,
+          });
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          scrollViewRef.current?.scrollTo({
+            y: Math.max(0, offsetY - lineStep),
+            animated: true,
+          });
+          return;
+        }
+        if (e.key === 'Home') {
+          e.preventDefault();
+          scrollViewRef.current?.scrollTo({ y: 0, animated: true });
+          return;
+        }
+        if (e.key === 'End') {
+          e.preventDefault();
+          scrollViewRef.current?.scrollTo({ y: maxY, animated: true });
+          return;
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [
+    isFocused,
+    activePanel,
+    hudVisible,
+    isWideDesktop,
+    readerConfig.fontSize,
+    readerConfig.readMode,
+    slices.length,
+    isTwoPageSpread,
+    handleOpenToc,
+    handleToggleFullscreen,
+    handleNextPaged,
+    handlePrevPaged,
+  ]);
 
   const currentOpOrdinal = useMemo(() => {
     if (!authorOnly || !effectiveOpMeta || !parsedPage || parsedPage.posts.length === 0) {
@@ -2197,6 +2992,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         {compactOrdinals.length > 1 ? (
           <ScrollView
             horizontal
+            style={{ flexGrow: 0, flexShrink: 0 }}
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.opOrdinalRow}
           >
@@ -2245,15 +3041,20 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
       ? activeSlice?.chapterTitle
       : displayPosts.find((p) => p.chapterTitle)?.chapterTitle) || displayTitle;
 
-  const prevSlice = pagedSliceIndex > 0 ? slices[pagedSliceIndex - 1] : undefined;
-  const nextSlice =
-    pagedSliceIndex < slices.length - 1 ? slices[pagedSliceIndex + 1] : undefined;
+  const pagedStep = isTwoPageSpread ? 2 : 1;
+  const prevSliceIdx = Math.max(0, pagedSliceIndex - pagedStep);
+  const nextSliceIdx = pagedSliceIndex + pagedStep;
+  const hasLocalPrevSlice = pagedSliceIndex > 0;
+  const hasLocalNextSlice = nextSliceIdx < slices.length;
 
-  const renderSliceView = useCallback(
-    (slice: NovelPagedSlice | undefined, sliceIdx: number) => (
+  const renderSingleSliceColumn = useCallback(
+    (slice: NovelPagedSlice | undefined, sliceIdx: number, isSpreadHalf: boolean = false) => (
       <View
         style={{
           flex: 1,
+          width: '100%',
+          maxWidth: isDesktopLayout && !isSpreadHalf ? desktopMaxWidth : undefined,
+          alignSelf: 'center',
           paddingHorizontal: readerConfig.horizontalPadding,
           paddingTop: PAGED_PADDING_TOP,
           paddingBottom: PAGED_PADDING_BOTTOM,
@@ -2288,6 +3089,8 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
               )}
             </View>
           </>
+        ) : isSpreadHalf ? (
+          <View style={styles.centerBox} />
         ) : (
           <View style={styles.centerBox}>
             <MyText style={{ color: colors.readerTextMuted }}>
@@ -2297,7 +3100,67 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         )}
       </View>
     ),
-    [readerConfig.horizontalPadding, colors.readerBg, colors.divider, colors.readerTextMuted, displayTitle, renderBlock, authorOnly],
+    [
+      isDesktopLayout,
+      desktopMaxWidth,
+      readerConfig.horizontalPadding,
+      colors.readerBg,
+      colors.divider,
+      colors.readerTextMuted,
+      displayTitle,
+      renderBlock,
+      authorOnly,
+    ],
+  );
+
+  const renderSpreadOrSlice = useCallback(
+    (startIdx: number) => {
+      if (!isTwoPageSpread) {
+        return renderSingleSliceColumn(slices[startIdx], startIdx, false);
+      }
+      const leftSlice = slices[startIdx];
+      const rightSlice = slices[startIdx + 1];
+      return (
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: colors.readerBg,
+            alignItems: 'center',
+          }}
+        >
+          <View
+            style={{
+              flex: 1,
+              flexDirection: 'row',
+              width: '100%',
+              maxWidth: pagedColumnWidth * 2 + 24,
+            }}
+          >
+            <View style={{ flex: 1 }}>
+              {renderSingleSliceColumn(leftSlice, startIdx, true)}
+            </View>
+            <View
+              style={{
+                width: 1,
+                backgroundColor: colors.divider,
+                marginVertical: 18,
+              }}
+            />
+            <View style={{ flex: 1 }}>
+              {renderSingleSliceColumn(rightSlice, startIdx + 1, true)}
+            </View>
+          </View>
+        </View>
+      );
+    },
+    [
+      isTwoPageSpread,
+      slices,
+      colors.readerBg,
+      colors.divider,
+      pagedColumnWidth,
+      renderSingleSliceColumn,
+    ],
   );
 
   const renderErrorOrAccessDenied = (reason: string, isAuthError: boolean) => (
@@ -2369,6 +3232,774 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
     </View>
   );
 
+  const lastLoadedScrollPage =
+    scrollDisplaySegments.length > 0
+      ? scrollDisplaySegments[scrollDisplaySegments.length - 1].page
+      : currentPage;
+  const firstLoadedScrollPage =
+    scrollDisplaySegments.length > 0 ? scrollDisplaySegments[0].page : currentPage;
+
+  const renderTocPanelContent = (isSidebar: boolean) => {
+    const listHeightStyle = isSidebar ? { flex: 1, minHeight: 0 } : { height: 310 };
+    const fallbackListHeightStyle = isSidebar ? { flex: 1, minHeight: 0 } : { height: 280 };
+
+    return (
+      <View style={isSidebar ? styles.sidebarInner : undefined}>
+        <View style={styles.sheetHeader}>
+          <MyText style={[styles.sheetTitle, { color: colors.text }]}>
+            {tocTab === 'directory' && displayTocEntries.length > 0
+              ? `章节目录 (${displayTocEntries.length})`
+              : fullOpScanComplete && displayFullOpEntries.length > 0
+              ? `全楼目录 (${displayFullOpEntries.length})`
+              : fullOpTocEntries.length > 0
+              ? `全楼目录 (已载 ${fullOpTocEntries.length})`
+              : '楼主发帖直达'}
+          </MyText>
+          <View style={styles.tocHeaderRight}>
+            {maxPage > 1 ? (
+              <MyText style={{ fontSize: 11, color: colors.textSecondary }}>
+                P.{currentPage}/{maxPage}
+              </MyText>
+            ) : null}
+            <TouchableOpacity onPress={() => setActivePanel('none')}>
+              <MyText style={{ color: colors.primary, fontWeight: '700' }}>关闭</MyText>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        {/* Two-tab switcher: explicit directory vs OP floors */}
+        <View style={[styles.tocTabRow, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+          <TouchableOpacity
+            onPress={() => {
+              userInteractedTocRef.current = false;
+              setTocTab('directory');
+            }}
+            style={[
+              styles.tocTabBtn,
+              tocTab === 'directory' ? { backgroundColor: colors.primary } : null,
+            ]}
+          >
+            <MyText
+              style={{
+                fontSize: 12,
+                fontWeight: '700',
+                color: tocTab === 'directory' ? colors.primaryText : colors.textSecondary,
+              }}
+            >
+              章节目录{threadTocEntries.length > 0 ? ` (${threadTocEntries.length})` : ''}
+            </MyText>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => {
+              userInteractedTocRef.current = false;
+              setTocTab('floors');
+            }}
+            style={[
+              styles.tocTabBtn,
+              tocTab === 'floors' ? { backgroundColor: colors.primary } : null,
+            ]}
+          >
+            <MyText
+              style={{
+                fontSize: 12,
+                fontWeight: '700',
+                color: tocTab === 'floors' ? colors.primaryText : colors.textSecondary,
+              }}
+            >
+              {fullOpScanComplete && fullOpTocEntries.length > 0
+                ? `全楼目录 (${fullOpTocEntries.length})`
+                : fullOpScanLoading && fullOpTocEntries.length > 0
+                ? `全楼目录 (${fullOpTocEntries.length}…)`
+                : fullOpTocEntries.length > 0
+                ? `全楼目录 (已载 ${fullOpTocEntries.length})`
+                : `贴主楼层 (${maxPage > 1 ? `本页 ${opFloorEntries.length}` : opFloorEntries.length})`}
+            </MyText>
+          </TouchableOpacity>
+        </View>
+
+        {tocTab === 'directory' ? (
+          tocLoading ? (
+            <View style={{ paddingVertical: 20, alignItems: 'center', gap: 8 }}>
+              <ActivityIndicator size="small" color={colors.primary} />
+              <MyText style={{ fontSize: 12, color: colors.textSecondary }}>
+                正在扫描首楼目录...
+              </MyText>
+            </View>
+          ) : threadTocEntries.length > 0 ? (
+            <View
+              style={isSidebar ? { flex: 1, minHeight: 0 } : undefined}
+              {...(Platform.OS === 'web'
+                ? ({
+                    onWheel: () => {
+                      userInteractedTocRef.current = true;
+                    },
+                  } as any)
+                : {})}
+            >
+              {/* Chapter quick-jump input */}
+              <View style={styles.pageJumpRow}>
+                <View
+                  style={[
+                    styles.chapterSearchBox,
+                    {
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface,
+                    },
+                  ]}
+                >
+                  <TextInput
+                    allowFontScaling={false}
+                    value={chapterQuery}
+                    onChangeText={(txt) => {
+                      if (txt.trim().length > 0) {
+                        userInteractedTocRef.current = true;
+                      }
+                      setChapterQuery(txt);
+                    }}
+                    onSubmitEditing={handleSubmitChapterJump}
+                    placeholder={`章号 (1-${threadTocEntries.length}) 或搜索章节名...`}
+                    placeholderTextColor={colors.textSecondary}
+                    returnKeyType="go"
+                    style={[styles.chapterSearchInput, { color: colors.text }]}
+                  />
+                  {chapterQuery.length > 0 ? (
+                    <TouchableOpacity
+                      onPress={() => setChapterQuery('')}
+                      style={styles.chapterClearBtn}
+                    >
+                      <MyText style={{ fontSize: 14, color: colors.textSecondary }}>×</MyText>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+                <TouchableOpacity
+                  onPress={handleSubmitChapterJump}
+                  style={[styles.pageJumpBtn, { backgroundColor: colors.primary }]}
+                >
+                  <MyText style={{ color: colors.primaryText, fontSize: 12, fontWeight: '700' }}>
+                    直达
+                  </MyText>
+                </TouchableOpacity>
+              </View>
+
+              {/* Compact quick chapter actions */}
+              <ScrollView
+                horizontal
+                style={{ flexGrow: 0, flexShrink: 0 }}
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.tocActionRow}
+              >
+                <TouchableOpacity
+                  onPress={() => setTocDescending((prev) => !prev)}
+                  style={[
+                    styles.tocActionChip,
+                    {
+                      backgroundColor: tocDescending ? colors.accentSoft : colors.surface,
+                      borderColor: tocDescending ? colors.primary : colors.border,
+                    },
+                  ]}
+                >
+                  <MyText
+                    style={{
+                      fontSize: 11,
+                      fontWeight: '600',
+                      color: tocDescending ? colors.primary : colors.text,
+                    }}
+                  >
+                    {tocDescending ? '倒序 ↓' : '正序 ↑'}
+                  </MyText>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => handleSelectTocEntry(displayTocEntries[0])}
+                  style={[
+                    styles.tocActionChip,
+                    { backgroundColor: colors.surface, borderColor: colors.border },
+                  ]}
+                >
+                  <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                    首章
+                  </MyText>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() =>
+                    handleSelectTocEntry(displayTocEntries[displayTocEntries.length - 1])
+                  }
+                  style={[
+                    styles.tocActionChip,
+                    { backgroundColor: colors.surface, borderColor: colors.border },
+                  ]}
+                >
+                  <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                    最新章
+                  </MyText>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={handleLocateCurrentChapterInToc}
+                  style={[
+                    styles.tocActionChip,
+                    { backgroundColor: colors.surface, borderColor: colors.border },
+                  ]}
+                >
+                  <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                    定位当前
+                  </MyText>
+                </TouchableOpacity>
+              </ScrollView>
+
+              {chapterQuery.trim().length > 0 ? (
+                <MyText style={{ fontSize: 11, color: colors.textSecondary, marginBottom: 4 }}>
+                  匹配 {displayedTocEntries.length} / {threadTocEntries.length} 章
+                </MyText>
+              ) : null}
+
+              <FlatList
+                ref={tocListRef}
+                data={displayedTocEntries}
+                keyExtractor={(item) => item.entry.id}
+                style={listHeightStyle}
+                keyboardShouldPersistTaps="handled"
+                initialNumToRender={20}
+                maxToRenderPerBatch={30}
+                windowSize={9}
+                getItemLayout={(_data, index) => ({
+                  length: TOC_ROW_HEIGHT,
+                  offset: TOC_ROW_HEIGHT * index,
+                  index,
+                })}
+                onLayout={() => {
+                  if (!userInteractedTocRef.current && chapterQuery.trim().length === 0) {
+                    scrollListToTocIndex(tocListRef, displayedTocEntries, false);
+                  }
+                }}
+                onScrollBeginDrag={() => {
+                  userInteractedTocRef.current = true;
+                }}
+                onScrollToIndexFailed={(info) => {
+                  tocListRef.current?.scrollToOffset({
+                    offset: Math.max(0, TOC_ROW_HEIGHT * info.index),
+                    animated: false,
+                  });
+                }}
+                ListEmptyComponent={
+                  <MyText
+                    style={{
+                      fontSize: 12,
+                      color: colors.textSecondary,
+                      textAlign: 'center',
+                      paddingVertical: 20,
+                    }}
+                  >
+                    没有找到匹配的章节
+                  </MyText>
+                }
+                renderItem={({ item: { entry, chapterNumber } }) => {
+                  const isCurrentChapter = Boolean(
+                    (currentActiveOpPid && entry.pid === currentActiveOpPid) ||
+                      (!currentActiveOpPid &&
+                        effectiveActiveFloorLabel &&
+                        entry.floorLabel === effectiveActiveFloorLabel &&
+                        (!entry.page || entry.page === currentPage)),
+                  );
+                  const metaHint = [
+                    entry.page ? `P.${entry.page}` : '',
+                    entry.floorLabel || '',
+                    isCurrentChapter ? '当前' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  return (
+                    <TouchableOpacity
+                      onPress={() => handleSelectTocEntry(entry)}
+                      style={[
+                        styles.tocItem,
+                        {
+                          borderBottomColor: colors.divider,
+                          backgroundColor: isCurrentChapter ? colors.accentSoft : 'transparent',
+                          paddingHorizontal: isCurrentChapter ? 8 : 4,
+                          borderRadius: 6,
+                        },
+                      ]}
+                    >
+                      <View style={styles.tocItemHeader}>
+                        <MyText
+                          style={{
+                            fontSize: 11,
+                            fontWeight: '700',
+                            color: isCurrentChapter ? colors.primary : colors.textSecondary,
+                            minWidth: 34,
+                            marginRight: 6,
+                          }}
+                        >
+                          #{chapterNumber}
+                        </MyText>
+                        <MyText
+                          numberOfLines={2}
+                          style={{
+                            flex: 1,
+                            fontSize: 13,
+                            lineHeight: 17,
+                            fontWeight: isCurrentChapter ? '700' : '500',
+                            color: isCurrentChapter ? colors.primary : colors.text,
+                          }}
+                        >
+                          {entry.title}
+                        </MyText>
+                        {metaHint ? (
+                          <MyText
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 11,
+                              color: isCurrentChapter ? colors.primary : colors.textSecondary,
+                              marginLeft: 8,
+                            }}
+                          >
+                            {metaHint}
+                          </MyText>
+                        ) : null}
+                      </View>
+                    </TouchableOpacity>
+                  );
+                }}
+              />
+            </View>
+          ) : (
+            <View style={{ paddingVertical: 20, alignItems: 'center', gap: 10 }}>
+              <MyText style={{ fontSize: 13, color: colors.textSecondary, textAlign: 'center' }}>
+                未在首楼检测到目录，已按贴主楼层生成导航。
+              </MyText>
+              <TouchableOpacity
+                onPress={() => {
+                  userInteractedTocRef.current = false;
+                  setTocTab('floors');
+                }}
+                style={[styles.pageJumpBtn, { backgroundColor: colors.primary }]}
+              >
+                <MyText style={{ color: colors.primaryText, fontSize: 12, fontWeight: '700' }}>
+                  查看贴主楼层
+                </MyText>
+              </TouchableOpacity>
+            </View>
+          )
+        ) : (
+          <View
+            style={isSidebar ? { flex: 1, minHeight: 0 } : undefined}
+            {...(Platform.OS === 'web'
+              ? ({
+                  onWheel: () => {
+                    userInteractedTocRef.current = true;
+                  },
+                } as any)
+              : {})}
+          >
+            {!showAllFloors && displayFullOpEntries.length > 0 ? (
+              <>
+                {/* Search + ordinal quick-jump bar for full-thread OP directory */}
+                <View style={styles.pageJumpRow}>
+                  <View
+                    style={[
+                      styles.chapterSearchBox,
+                      {
+                        borderColor: colors.border,
+                        backgroundColor: colors.surface,
+                      },
+                    ]}
+                  >
+                    <TextInput
+                      allowFontScaling={false}
+                      value={opTocQuery}
+                      onChangeText={(txt) => {
+                        if (txt.trim().length > 0) {
+                          userInteractedTocRef.current = true;
+                        }
+                        setOpTocQuery(txt);
+                      }}
+                      onSubmitEditing={handleSubmitFullOpJump}
+                      placeholder={
+                        fullOpScanComplete
+                          ? `序号 (1-${displayFullOpEntries.length}) 或搜索标题...`
+                          : '输入序号或搜索已加载标题...'
+                      }
+                      placeholderTextColor={colors.textSecondary}
+                      returnKeyType="go"
+                      style={[styles.chapterSearchInput, { color: colors.text }]}
+                    />
+                    {opTocQuery.length > 0 ? (
+                      <TouchableOpacity
+                        onPress={() => setOpTocQuery('')}
+                        style={styles.chapterClearBtn}
+                      >
+                        <MyText style={{ fontSize: 14, color: colors.textSecondary }}>×</MyText>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+                  <TouchableOpacity
+                    onPress={handleSubmitFullOpJump}
+                    style={[styles.pageJumpBtn, { backgroundColor: colors.primary }]}
+                  >
+                    <MyText style={{ color: colors.primaryText, fontSize: 12, fontWeight: '700' }}>
+                      直达
+                    </MyText>
+                  </TouchableOpacity>
+                </View>
+
+                {/* Quick actions */}
+                <ScrollView
+                  horizontal
+                  style={{ flexGrow: 0, flexShrink: 0 }}
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.tocActionRow}
+                >
+                  <TouchableOpacity
+                    onPress={() => setOpTocDescending((prev) => !prev)}
+                    style={[
+                      styles.tocActionChip,
+                      {
+                        backgroundColor: opTocDescending ? colors.accentSoft : colors.surface,
+                        borderColor: opTocDescending ? colors.primary : colors.border,
+                      },
+                    ]}
+                  >
+                    <MyText
+                      style={{
+                        fontSize: 11,
+                        fontWeight: '600',
+                        color: opTocDescending ? colors.primary : colors.text,
+                      }}
+                    >
+                      {opTocDescending ? '倒序 ↓' : '正序 ↑'}
+                    </MyText>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => handleSelectTocEntry(displayFullOpEntries[0])}
+                    style={[
+                      styles.tocActionChip,
+                      { backgroundColor: colors.surface, borderColor: colors.border },
+                    ]}
+                  >
+                    <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                      首篇
+                    </MyText>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => {
+                      if (fullOpScanComplete) {
+                        handleSelectTocEntry(displayFullOpEntries[displayFullOpEntries.length - 1]);
+                      } else {
+                        handleJumpToLatestOpPost();
+                      }
+                    }}
+                    style={[
+                      styles.tocActionChip,
+                      { backgroundColor: colors.surface, borderColor: colors.border },
+                    ]}
+                  >
+                    <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                      最新篇
+                    </MyText>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={handleLocateCurrentInFullOp}
+                    style={[
+                      styles.tocActionChip,
+                      { backgroundColor: colors.surface, borderColor: colors.border },
+                    ]}
+                  >
+                    <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                      定位当前
+                    </MyText>
+                  </TouchableOpacity>
+                  {fullOpScanTruncated && !fullOpScanLoading ? (
+                    <TouchableOpacity
+                      onPress={() => scanFullOpDirectory({ expandAll: true })}
+                      style={[
+                        styles.tocActionChip,
+                        { backgroundColor: colors.accentSoft, borderColor: colors.primary },
+                      ]}
+                    >
+                      <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                        继续扫描全部
+                      </MyText>
+                    </TouchableOpacity>
+                  ) : fullOpScanFailed && !fullOpScanLoading ? (
+                    <TouchableOpacity
+                      onPress={() => scanFullOpDirectory({ expandAll: fullOpScanTruncated })}
+                      style={[
+                        styles.tocActionChip,
+                        { backgroundColor: colors.accentSoft, borderColor: colors.primary },
+                      ]}
+                    >
+                      <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                        重试扫描
+                      </MyText>
+                    </TouchableOpacity>
+                  ) : fullOpScanComplete && !fullOpScanLoading ? (
+                    <TouchableOpacity
+                      onPress={() => scanFullOpDirectory({ force: true })}
+                      style={[
+                        styles.tocActionChip,
+                        { backgroundColor: colors.surface, borderColor: colors.border },
+                      ]}
+                    >
+                      <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
+                        刷新目录
+                      </MyText>
+                    </TouchableOpacity>
+                  ) : null}
+                </ScrollView>
+
+                {/* Scan progress / exact summary status */}
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    marginBottom: 6,
+                    gap: 6,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                    {fullOpScanLoading ? (
+                      <ActivityIndicator size="small" color={colors.primary} />
+                    ) : null}
+                    <MyText style={{ fontSize: 11, color: colors.textSecondary, flexShrink: 1 }}>
+                      {fullOpScanLoading && fullOpScanProgress
+                        ? `正在汇总全楼目录：${fullOpScanProgress.done}/${fullOpScanProgress.total} 页（已载 ${fullOpTocEntries.length} 篇）...`
+                        : fullOpScanComplete && fullOpScanProgress
+                        ? `已汇总全楼 ${displayFullOpEntries.length} 篇（共 ${fullOpScanProgress.total} 页）`
+                        : fullOpScanTruncated && fullOpScanProgress
+                        ? `已汇总前 ${fullOpScanProgress.done}/${fullOpScanProgress.total} 页（共 ${fullOpTocEntries.length} 篇）`
+                        : fullOpScanFailed
+                        ? `部分页面加载失败（已载 ${displayFullOpEntries.length} 篇），可点重试`
+                        : opTocQuery.trim().length > 0
+                        ? `匹配 ${displayedFullOpEntries.length} / ${displayFullOpEntries.length} 篇`
+                        : `当前显示 ${displayFullOpEntries.length} 篇`}
+                    </MyText>
+                  </View>
+                  {!authorOnly && allFloorEntries.length > opFloorEntries.length ? (
+                    <TouchableOpacity
+                      onPress={() => {
+                        userInteractedTocRef.current = false;
+                        setShowAllFloors(true);
+                      }}
+                    >
+                      <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                        看本页全部 ({allFloorEntries.length})
+                      </MyText>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+
+                {opTocQuery.trim().length > 0 && (fullOpScanComplete || fullOpScanLoading) ? (
+                  <MyText style={{ fontSize: 11, color: colors.textSecondary, marginBottom: 4 }}>
+                    匹配 {displayedFullOpEntries.length} / {displayFullOpEntries.length} 篇
+                  </MyText>
+                ) : null}
+
+                <FlatList
+                  ref={fullOpListRef}
+                  data={displayedFullOpEntries}
+                  keyExtractor={(item) => item.entry.id}
+                  style={listHeightStyle}
+                  keyboardShouldPersistTaps="handled"
+                  initialNumToRender={20}
+                  maxToRenderPerBatch={30}
+                  windowSize={9}
+                  getItemLayout={(_data, index) => ({
+                    length: TOC_ROW_HEIGHT,
+                    offset: TOC_ROW_HEIGHT * index,
+                    index,
+                  })}
+                  onLayout={() => {
+                    if (!userInteractedTocRef.current && opTocQuery.trim().length === 0) {
+                      scrollListToTocIndex(fullOpListRef, displayedFullOpEntries, false);
+                    }
+                  }}
+                  onScrollBeginDrag={() => {
+                    userInteractedTocRef.current = true;
+                  }}
+                  onScrollToIndexFailed={(info) => {
+                    fullOpListRef.current?.scrollToOffset({
+                      offset: Math.max(0, TOC_ROW_HEIGHT * info.index),
+                      animated: false,
+                    });
+                  }}
+                  ListEmptyComponent={
+                    <MyText
+                      style={{
+                        fontSize: 12,
+                        color: colors.textSecondary,
+                        textAlign: 'center',
+                        paddingVertical: 20,
+                      }}
+                    >
+                      没有找到匹配的楼层
+                    </MyText>
+                  }
+                  renderItem={({ item: { entry, chapterNumber } }) => {
+                    const isCurrent = Boolean(
+                      currentActiveOpPid && entry.pid === currentActiveOpPid,
+                    );
+                    const metaHint = [
+                      entry.page ? `P.${entry.page}` : '',
+                      entry.floorLabel || '',
+                      isCurrent ? '当前' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <TouchableOpacity
+                        onPress={() => handleSelectTocEntry(entry)}
+                        style={[
+                          styles.tocItem,
+                          {
+                            borderBottomColor: colors.divider,
+                            backgroundColor: isCurrent ? colors.accentSoft : 'transparent',
+                            paddingHorizontal: isCurrent ? 8 : 4,
+                            borderRadius: 6,
+                          },
+                        ]}
+                      >
+                        <View style={styles.tocItemHeader}>
+                          <MyText
+                            style={{
+                              fontSize: 11,
+                              fontWeight: '700',
+                              color: isCurrent ? colors.primary : colors.textSecondary,
+                              minWidth: 38,
+                              marginRight: 6,
+                            }}
+                          >
+                            #{chapterNumber}
+                          </MyText>
+                          <MyText
+                            numberOfLines={2}
+                            style={{
+                              flex: 1,
+                              fontSize: 13,
+                              lineHeight: 17,
+                              fontWeight: isCurrent ? '700' : '500',
+                              color: isCurrent ? colors.primary : colors.text,
+                            }}
+                          >
+                            {entry.title}
+                          </MyText>
+                          {metaHint ? (
+                            <MyText
+                              numberOfLines={1}
+                              style={{
+                                fontSize: 11,
+                                color: isCurrent ? colors.primary : colors.textSecondary,
+                                marginLeft: 8,
+                              }}
+                            >
+                              {metaHint}
+                            </MyText>
+                          ) : null}
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  }}
+                />
+              </>
+            ) : (
+              <>
+                {renderOpPostJumpControls()}
+                {!authorOnly && allFloorEntries.length > opFloorEntries.length ? (
+                  <View style={styles.floorFilterRow}>
+                    <MyText style={{ fontSize: 11, color: colors.textSecondary }}>
+                      {showAllFloors ? '当前显示本页全部楼层' : '仅显示贴主楼层'}
+                    </MyText>
+                    <TouchableOpacity
+                      onPress={() => {
+                        userInteractedTocRef.current = false;
+                        setShowAllFloors((prev) => !prev);
+                      }}
+                    >
+                      <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                        {showAllFloors ? '返回全楼目录' : `显示全部 (${allFloorEntries.length})`}
+                      </MyText>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
+                <FlatList
+                  ref={fallbackFloorsListRef}
+                  data={fallbackFloorItems}
+                  keyExtractor={(item) => item.entry.id}
+                  style={fallbackListHeightStyle}
+                  keyboardShouldPersistTaps="handled"
+                  initialNumToRender={20}
+                  maxToRenderPerBatch={30}
+                  windowSize={9}
+                  getItemLayout={(_data, index) => ({
+                    length: TOC_ROW_HEIGHT,
+                    offset: TOC_ROW_HEIGHT * index,
+                    index,
+                  })}
+                  onLayout={() => {
+                    if (!userInteractedTocRef.current) {
+                      scrollListToTocIndex(fallbackFloorsListRef, fallbackFloorItems, false);
+                    }
+                  }}
+                  onScrollBeginDrag={() => {
+                    userInteractedTocRef.current = true;
+                  }}
+                  onScrollToIndexFailed={(info) => {
+                    fallbackFloorsListRef.current?.scrollToOffset({
+                      offset: Math.max(0, TOC_ROW_HEIGHT * info.index),
+                      animated: false,
+                    });
+                  }}
+                  ListEmptyComponent={
+                    <MyText style={{ color: colors.textSecondary, paddingVertical: 16, textAlign: 'center' }}>
+                      当前页暂无贴主楼层
+                    </MyText>
+                  }
+                  renderItem={({ item: { entry }, index: idx }) => {
+                    const isCurrent = Boolean(
+                      currentActiveOpPid && entry.pid === currentActiveOpPid,
+                    );
+                    const showOrdinal = Boolean(
+                      !(showAllFloors && !authorOnly) && authorOnly && effectiveOpMeta,
+                    );
+                    const ordinal = showOrdinal
+                      ? computeOpPostOrdinal(currentPage, idx, effectiveOpMeta!.postsPerPage)
+                      : undefined;
+                    const headerLabel = ordinal
+                      ? `第 ${ordinal} 次 · ${entry.floorLabel || '楼层'}${isCurrent ? ' · 当前' : ''}`
+                      : `${entry.floorLabel || '楼层'} · P.${entry.page || currentPage}${isCurrent ? ' · 当前' : ''}`;
+                    return (
+                      <TouchableOpacity
+                        onPress={() => handleSelectTocEntry(entry)}
+                        style={[
+                          styles.tocItem,
+                          {
+                            borderBottomColor: colors.divider,
+                            backgroundColor: isCurrent ? colors.accentSoft : 'transparent',
+                            paddingHorizontal: isCurrent ? 8 : 4,
+                            borderRadius: 6,
+                          },
+                        ]}
+                      >
+                        <MyText numberOfLines={1} style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
+                          {headerLabel}
+                        </MyText>
+                        <MyText
+                          numberOfLines={1}
+                          style={{ fontSize: 13, color: colors.text, marginTop: 2 }}
+                        >
+                          {entry.title}
+                        </MyText>
+                      </TouchableOpacity>
+                    );
+                  }}
+                />
+              </>
+            )}
+          </View>
+        )}
+      </View>
+    );
+  };
+
   return (
     <View style={[styles.container, { backgroundColor: colors.readerBg }]}>
       <StatusBar
@@ -2377,174 +4008,454 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         backgroundColor={hudVisible ? colors.surfaceAlt : colors.readerBg}
       />
 
-      {/* Reader Content */}
-      <View style={styles.contentArea} onLayout={handleContentAreaLayout}>
-        {loading && !parsedPage ? (
-          <View style={styles.centerBox}>
-            <ActivityIndicator size="large" color={colors.primary} />
-            <MyText style={{ marginTop: 12, color: colors.readerTextMuted, fontSize: 14 }}>
-              正在加载正文...
+      {/* Unobtrusive Desktop Top Toolbar */}
+      {isDesktopLayout ? (
+        <View
+          style={[
+            styles.desktopTopBar,
+            { backgroundColor: colors.surfaceAlt, borderBottomColor: colors.border },
+          ]}
+        >
+          <TouchableOpacity
+            onPress={() => {
+              persistProgress();
+              navigation.goBack();
+            }}
+            style={[
+              styles.desktopBarBtn,
+              { backgroundColor: colors.card, borderColor: colors.border },
+            ]}
+          >
+            <MyText style={{ color: colors.text, fontSize: 12, fontWeight: '600' }}>← 返回</MyText>
+          </TouchableOpacity>
+
+          <View style={styles.desktopTitleGroup}>
+            <MyText
+              numberOfLines={1}
+              style={{ fontSize: 14, fontWeight: '700', color: colors.text }}
+            >
+              {displayTitle}
+            </MyText>
+            <MyText numberOfLines={1} style={{ fontSize: 11, color: colors.textSecondary }}>
+              {displayAuthorName} · P.{currentPage}/{maxPage}
             </MyText>
           </View>
-        ) : parsedPage?.accessDeniedReason ? (
-          renderErrorOrAccessDenied(parsedPage.accessDeniedReason, true)
-        ) : errorMsg && !parsedPage ? (
-          renderErrorOrAccessDenied(errorMsg, false)
-        ) : readerConfig.readMode === 'paged' ? (
-          <NovelPagedTurnView
-            ref={pagedTurnRef}
-            viewportWidth={effectiveViewportWidth}
-            sliceKey={`${currentPage}-${pagedSliceIndex}-${slices.length}`}
-            pageKey={`${tid}-${currentPage}-${authorOnly}`}
-            isLoading={loading}
-            hudVisible={hudVisible}
-            backgroundColor={colors.readerBg}
-            textMutedColor={colors.readerTextMuted}
-            borderColor={colors.border}
-            hasLocalPrev={Boolean(prevSlice)}
-            hasLocalNext={Boolean(nextSlice)}
-            canGoPrevForumPage={currentPage > 1}
-            canGoNextForumPage={currentPage < maxPage}
-            currentPage={currentPage}
-            maxPage={maxPage}
-            renderPrevSlice={() => renderSliceView(prevSlice, pagedSliceIndex - 1)}
-            renderCurrentSlice={() => renderSliceView(activeSlice, pagedSliceIndex)}
-            renderNextSlice={() => renderSliceView(nextSlice, pagedSliceIndex + 1)}
-            onCommitPrev={handlePrevPaged}
-            onCommitNext={handleNextPaged}
-            onBoundaryPrev={() => Toast.show('已经是第一页了', { position: 0 })}
-            onBoundaryNext={() => Toast.show('已经是最后一页了', { position: 0 })}
-            onToggleHud={() => setHudVisible((prev) => !prev)}
-            onDismissHud={() => setHudVisible(false)}
-          />
-        ) : (
-          <ScrollView
-            ref={scrollViewRef}
-            style={styles.container}
-            contentContainerStyle={{
-              paddingHorizontal: readerConfig.horizontalPadding,
-              paddingTop: 20,
-              paddingBottom: 28,
-            }}
-            onLayout={handleScrollViewLayout}
-            onContentSizeChange={handleContentSizeChange}
-            onScrollBeginDrag={handleScrollBeginDrag}
-            onScroll={handleScroll}
-            onScrollEndDrag={handleScrollEnd}
-            onMomentumScrollEnd={handleScrollEnd}
-            scrollEventThrottle={120}
-            showsVerticalScrollIndicator={false}
+
+          <View style={styles.desktopBarActions}>
+            <TouchableOpacity
+              onPress={() => {
+                if (activePanel === 'toc') {
+                  setActivePanel('none');
+                } else {
+                  handleOpenToc();
+                }
+              }}
+              style={[
+                styles.desktopBarBtn,
+                {
+                  backgroundColor: activePanel === 'toc' ? colors.primary : colors.card,
+                  borderColor: activePanel === 'toc' ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <MyText
+                style={{
+                  fontSize: 12,
+                  fontWeight: '600',
+                  color: activePanel === 'toc' ? colors.primaryText : colors.text,
+                }}
+              >
+                目录
+              </MyText>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={handleToggleAuthorOnly}
+              style={[
+                styles.desktopBarBtn,
+                {
+                  backgroundColor: authorOnly ? colors.primary : colors.card,
+                  borderColor: authorOnly ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <MyText
+                style={{
+                  fontSize: 12,
+                  fontWeight: '600',
+                  color: authorOnly ? colors.primaryText : colors.text,
+                }}
+              >
+                {authorOnly ? '✓ 只看作者' : '只看作者'}
+              </MyText>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={handleCycleScriptConversion}
+              style={[
+                styles.desktopBarBtn,
+                {
+                  backgroundColor: scriptConversion !== 'off' ? colors.accentSoft : colors.card,
+                  borderColor: scriptConversion !== 'off' ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <MyText
+                style={{
+                  fontSize: 12,
+                  fontWeight: '600',
+                  color: scriptConversion !== 'off' ? colors.primary : colors.text,
+                }}
+              >
+                {scriptConversion === 'off' ? '简繁' : scriptConversionOption.shortLabel}
+              </MyText>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={() => setActivePanel(activePanel === 'typography' ? 'none' : 'typography')}
+              style={[
+                styles.desktopBarBtn,
+                {
+                  backgroundColor: activePanel === 'typography' ? colors.primary : colors.card,
+                  borderColor: activePanel === 'typography' ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <MyText
+                style={{
+                  fontSize: 12,
+                  fontWeight: '600',
+                  color: activePanel === 'typography' ? colors.primaryText : colors.text,
+                }}
+              >
+                排版
+              </MyText>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={() => setActivePanel(activePanel === 'theme' ? 'none' : 'theme')}
+              style={[
+                styles.desktopBarBtn,
+                {
+                  backgroundColor: activePanel === 'theme' ? colors.primary : colors.card,
+                  borderColor: activePanel === 'theme' ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <MyText
+                style={{
+                  fontSize: 12,
+                  fontWeight: '600',
+                  color: activePanel === 'theme' ? colors.primaryText : colors.text,
+                }}
+              >
+                主题
+              </MyText>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={handleToggleFavorite}
+              style={[
+                styles.desktopBarBtn,
+                {
+                  backgroundColor: isFavorited ? colors.accentSoft : colors.card,
+                  borderColor: isFavorited ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <MyText
+                style={{
+                  fontSize: 12,
+                  fontWeight: '700',
+                  color: isFavorited ? colors.primary : colors.text,
+                }}
+              >
+                {isFavorited ? '♥ 已藏' : '♡ 收藏'}
+              </MyText>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={handleToggleFullscreen}
+              style={[
+                styles.desktopBarBtn,
+                { backgroundColor: colors.card, borderColor: colors.border },
+              ]}
+            >
+              <MyText style={{ fontSize: 12, fontWeight: '600', color: colors.text }}>
+                {isFullscreen ? '退出全屏' : '全屏'}
+              </MyText>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Main Split Workspace: Collapsible Docked Left TOC Sidebar + Reader Content */}
+      <View style={styles.workspaceRow}>
+        {isWideDesktop && activePanel === 'toc' ? (
+          <View
+            style={[
+              styles.desktopTocSidebar,
+              { backgroundColor: colors.card, borderRightColor: colors.border },
+            ]}
           >
-            <Pressable onPress={handleScrollContentTap}>
-              {/* Thread Header inside ScrollView */}
-              <View style={[styles.threadHeader, { borderBottomColor: colors.divider }]}>
-                <MyText selectable style={[styles.threadTitle, { color: colors.readerText }]}>
-                  {displayTitle}
-                </MyText>
-                <View style={styles.threadMetaRow}>
-                  <MyText style={{ fontSize: 12, color: colors.readerTextMuted }}>
-                    作者：{displayAuthorName}
-                  </MyText>
-                  <MyText style={{ fontSize: 12, color: colors.readerTextMuted }}>
-                    {displaySectionName ? `${displaySectionName} · ` : ''}
-                    P.{currentPage} / {maxPage}
-                    {authorOnly ? ' · 只看作者' : ''}
-                  </MyText>
-                </View>
-              </View>
+            {renderTocPanelContent(true)}
+          </View>
+        ) : null}
 
-              {displayPosts.length > 0 ? (
-                displayPosts.map((post, pIdx) => (
-                  <View
-                    key={post.pid || String(pIdx)}
-                    onLayout={(e) => {
-                      const y = e.nativeEvent.layout.y;
-                      postOffsetsRef.current[post.pid] = y;
-                      if (pendingJumpPidRef.current && pendingJumpPidRef.current === post.pid) {
-                        pendingJumpPidRef.current = null;
-                        lastActiveScrollPidRef.current = post.pid;
-                        scrollViewRef.current?.scrollTo({ y, animated: true });
-                      }
-                    }}
-                    style={styles.postContainer}
+        {/* Reader Content */}
+        <View style={styles.contentArea} onLayout={handleContentAreaLayout}>
+          {loading && !parsedPage ? (
+            <View style={styles.centerBox}>
+              <ActivityIndicator size="large" color={colors.primary} />
+              <MyText style={{ marginTop: 12, color: colors.readerTextMuted, fontSize: 14 }}>
+                正在加载正文...
+              </MyText>
+            </View>
+          ) : parsedPage?.accessDeniedReason ? (
+            renderErrorOrAccessDenied(parsedPage.accessDeniedReason, true)
+          ) : errorMsg && !parsedPage ? (
+            renderErrorOrAccessDenied(errorMsg, false)
+          ) : readerConfig.readMode === 'paged' ? (
+            <NovelPagedTurnView
+              ref={pagedTurnRef}
+              viewportWidth={effectiveViewportWidth}
+              sliceKey={`${currentPage}-${pagedSliceIndex}-${slices.length}-${isTwoPageSpread ? '2p' : '1p'}`}
+              pageKey={`${tid}-${currentPage}-${authorOnly}`}
+              isLoading={loading}
+              hudVisible={hudVisible}
+              backgroundColor={colors.readerBg}
+              textMutedColor={colors.readerTextMuted}
+              borderColor={colors.border}
+              hasLocalPrev={hasLocalPrevSlice}
+              hasLocalNext={hasLocalNextSlice}
+              canGoPrevForumPage={currentPage > 1}
+              canGoNextForumPage={currentPage < maxPage}
+              currentPage={currentPage}
+              maxPage={maxPage}
+              renderPrevSlice={() => renderSpreadOrSlice(prevSliceIdx)}
+              renderCurrentSlice={() => renderSpreadOrSlice(pagedSliceIndex)}
+              renderNextSlice={() => renderSpreadOrSlice(nextSliceIdx)}
+              onCommitPrev={handlePrevPaged}
+              onCommitNext={handleNextPaged}
+              onBoundaryPrev={() => Toast.show('已经是第一页了', { position: 0 })}
+              onBoundaryNext={() => Toast.show('已经是最后一页了', { position: 0 })}
+              onToggleHud={() => {
+                if (!isDesktopLayout) {
+                  setHudVisible((prev) => !prev);
+                }
+              }}
+              onDismissHud={() => setHudVisible(false)}
+            />
+          ) : (
+            <ScrollView
+              ref={scrollViewRef}
+              style={styles.container}
+              contentContainerStyle={{
+                paddingHorizontal: isDesktopLayout ? 24 : readerConfig.horizontalPadding,
+                paddingTop: 20,
+                paddingBottom: 32,
+              }}
+              onLayout={handleScrollViewLayout}
+              onContentSizeChange={handleContentSizeChange}
+              onScrollBeginDrag={handleScrollBeginDrag}
+              onScroll={handleScroll}
+              onScrollEndDrag={handleScrollEnd}
+              onMomentumScrollEnd={handleScrollEnd}
+              scrollEventThrottle={120}
+              showsVerticalScrollIndicator={isDesktopLayout}
+            >
+              <Pressable
+                onPress={isDesktopLayout ? undefined : handleScrollContentTap}
+                style={{
+                  width: '100%',
+                  maxWidth: isDesktopLayout ? desktopMaxWidth : undefined,
+                  alignSelf: 'center',
+                }}
+              >
+                {/* Top-of-stream previous page button when resuming mid-work */}
+                {firstLoadedScrollPage > 1 ? (
+                  <TouchableOpacity
+                    disabled={loadingMoreTop}
+                    onPress={() => prependPrevScrollPage(firstLoadedScrollPage - 1)}
+                    style={[
+                      styles.prependPageBtn,
+                      { backgroundColor: colors.surface, borderColor: colors.border },
+                    ]}
                   >
-                    {!authorOnly || displayPosts.length > 1 ? (
-                      <View
-                        style={[
-                          styles.postMetaBar,
-                          {
-                            backgroundColor: colors.surface,
-                            borderColor: colors.divider,
-                          },
-                        ]}
-                      >
-                        <MyText style={{ fontSize: 12, fontWeight: '700', color: colors.primary }}>
-                          {post.floorLabel} · {post.authorName}
-                        </MyText>
-                        <MyText style={{ fontSize: 11, color: colors.readerTextMuted }}>
-                          {post.postDate}
-                        </MyText>
-                      </View>
+                    {loadingMoreTop ? (
+                      <ActivityIndicator size="small" color={colors.primary} />
                     ) : null}
+                    <MyText style={{ fontSize: 13, fontWeight: '600', color: colors.primary }}>
+                      {loadingMoreTop
+                        ? `正在加载第 ${firstLoadedScrollPage - 1} 页...`
+                        : `↑ 加载上一页 (第 ${firstLoadedScrollPage - 1} 页)`}
+                    </MyText>
+                  </TouchableOpacity>
+                ) : null}
 
-                    {post.blocks.map((block, bIdx) =>
-                      renderBlock(block, `${post.pid}-${bIdx}`),
-                    )}
+                {/* Thread Header inside ScrollView */}
+                <View style={[styles.threadHeader, { borderBottomColor: colors.divider }]}>
+                  <MyText selectable style={[styles.threadTitle, { color: colors.readerText }]}>
+                    {displayTitle}
+                  </MyText>
+                  <View style={styles.threadMetaRow}>
+                    <MyText style={{ fontSize: 12, color: colors.readerTextMuted }}>
+                      作者：{displayAuthorName}
+                    </MyText>
+                    <MyText style={{ fontSize: 12, color: colors.readerTextMuted }}>
+                      {displaySectionName ? `${displaySectionName} · ` : ''}
+                      P.{currentPage} / {maxPage}
+                      {authorOnly ? ' · 只看作者' : ''}
+                    </MyText>
                   </View>
-                ))
-              ) : (
-                <View style={styles.emptyPostsBox}>
-                  <MyText style={{ color: colors.readerTextMuted, fontSize: 14, textAlign: 'center' }}>
-                    {authorOnly
-                      ? '本页暂无作者正文楼层，可切换关闭“只看作者”或查看上一页/下一页'
-                      : '本页暂无可显示的内容'}
-                  </MyText>
                 </View>
-              )}
 
-              {/* Bottom Page Turn Footer in Scroll Mode */}
-              <View style={[styles.scrollPageFooter, { borderTopColor: colors.divider }]}>
-                <TouchableOpacity
-                  disabled={currentPage <= 1 || loading}
-                  onPress={() => goToForumPage(currentPage - 1)}
-                  style={[
-                    styles.footerPageBtn,
-                    {
-                      backgroundColor: colors.surface,
-                      borderColor: colors.border,
-                      opacity: currentPage <= 1 ? 0.45 : 1,
-                    },
-                  ]}
-                >
-                  <MyText style={{ color: colors.text, fontWeight: '600', fontSize: 13 }}>
-                    上一页
-                  </MyText>
-                </TouchableOpacity>
+                {scrollDisplaySegments.length > 0 ? (
+                  scrollDisplaySegments.map((seg, segIdx) => (
+                    <View
+                      key={`seg-${seg.page}`}
+                      onLayout={(e) => {
+                        pageOffsetsRef.current[seg.page] = e.nativeEvent.layout.y;
+                        pageHeightsRef.current[seg.page] = e.nativeEvent.layout.height;
+                      }}
+                    >
+                      {segIdx > 0 ? (
+                        <View style={[styles.pageBoundaryDivider, { borderColor: colors.divider }]}>
+                          <View style={[styles.postSeparatorLine, { backgroundColor: colors.divider }]} />
+                          <MyText
+                            style={{
+                              fontSize: 11,
+                              fontWeight: '600',
+                              color: colors.readerTextMuted,
+                              marginHorizontal: 10,
+                            }}
+                          >
+                            第 {seg.page} / {seg.parsed.maxPage || maxPage} 页
+                          </MyText>
+                          <View style={[styles.postSeparatorLine, { backgroundColor: colors.divider }]} />
+                        </View>
+                      ) : null}
 
-                <MyText style={{ fontSize: 13, color: colors.readerTextMuted, fontWeight: '600' }}>
-                  第 {currentPage} / {maxPage} 页
-                </MyText>
+                      {seg.posts.length > 0 ? (
+                        seg.posts.map((post, pIdx) => (
+                          <View
+                            key={`${seg.page}-${post.pid || String(pIdx)}`}
+                            onLayout={(e) => {
+                              const relY = e.nativeEvent.layout.y;
+                              postRelOffsetsRef.current[post.pid] = { page: seg.page, y: relY };
+                              const segY = pageOffsetsRef.current[seg.page] ?? 0;
+                              const absY = segY + relY;
+                              postOffsetsRef.current[post.pid] = absY;
+                              if (pendingJumpPidRef.current && pendingJumpPidRef.current === post.pid) {
+                                pendingJumpPidRef.current = null;
+                                lastActiveScrollPidRef.current = post.pid;
+                                setTocScrollActivePid(post.pid);
+                                setActiveFloorLabel(post.floorLabel || null);
+                                scrollViewRef.current?.scrollTo({ y: absY, animated: true });
+                              }
+                            }}
+                            style={styles.postContainer}
+                          >
+                            {!authorOnly || seg.posts.length > 1 ? (
+                              <View
+                                style={[
+                                  styles.postMetaBar,
+                                  {
+                                    backgroundColor: colors.surface,
+                                    borderColor: colors.divider,
+                                  },
+                                ]}
+                              >
+                                <MyText style={{ fontSize: 12, fontWeight: '700', color: colors.primary }}>
+                                  {post.floorLabel} · {post.authorName}
+                                </MyText>
+                                <MyText style={{ fontSize: 11, color: colors.readerTextMuted }}>
+                                  {post.postDate}
+                                </MyText>
+                              </View>
+                            ) : null}
 
-                <TouchableOpacity
-                  disabled={currentPage >= maxPage || loading}
-                  onPress={() => goToForumPage(currentPage + 1)}
-                  style={[
-                    styles.footerPageBtn,
-                    {
-                      backgroundColor: colors.surface,
-                      borderColor: colors.border,
-                      opacity: currentPage >= maxPage ? 0.45 : 1,
-                    },
-                  ]}
-                >
-                  <MyText style={{ color: colors.text, fontWeight: '600', fontSize: 13 }}>
-                    下一页
-                  </MyText>
-                </TouchableOpacity>
-              </View>
-            </Pressable>
-          </ScrollView>
-        )}
+                            {post.blocks.map((block, bIdx) =>
+                              renderBlock(block, `${seg.page}-${post.pid}-${bIdx}`),
+                            )}
+                          </View>
+                        ))
+                      ) : (
+                        <View style={styles.emptyPostsBox}>
+                          <MyText style={{ color: colors.readerTextMuted, fontSize: 14, textAlign: 'center' }}>
+                            {authorOnly
+                              ? `第 ${seg.page} 页暂无作者正文楼层`
+                              : `第 ${seg.page} 页暂无可显示的内容`}
+                          </MyText>
+                        </View>
+                      )}
+                    </View>
+                  ))
+                ) : (
+                  <View style={styles.emptyPostsBox}>
+                    <MyText style={{ color: colors.readerTextMuted, fontSize: 14, textAlign: 'center' }}>
+                      {authorOnly
+                        ? '本页暂无作者正文楼层，可切换关闭“只看作者”或查看上一页/下一页'
+                        : '本页暂无可显示的内容'}
+                    </MyText>
+                  </View>
+                )}
+
+                {/* Seamless Scroll Footer / Subtle Bottom Loading Indicator */}
+                {loadingMoreBottom ? (
+                  <View style={styles.bottomLoadingFooter}>
+                    <ActivityIndicator size="small" color={colors.primary} />
+                    <MyText style={{ fontSize: 12, color: colors.readerTextMuted }}>
+                      正在加载第 {lastLoadedScrollPage + 1} 页...
+                    </MyText>
+                  </View>
+                ) : (
+                  <View style={[styles.scrollPageFooter, { borderTopColor: colors.divider }]}>
+                    <TouchableOpacity
+                      disabled={currentPage <= 1 || loading}
+                      onPress={() => goToForumPage(currentPage - 1)}
+                      style={[
+                        styles.footerPageBtn,
+                        {
+                          backgroundColor: colors.surface,
+                          borderColor: colors.border,
+                          opacity: currentPage <= 1 ? 0.45 : 1,
+                        },
+                      ]}
+                    >
+                      <MyText style={{ color: colors.text, fontWeight: '600', fontSize: 13 }}>
+                        上一页
+                      </MyText>
+                    </TouchableOpacity>
+
+                    <MyText style={{ fontSize: 13, color: colors.readerTextMuted, fontWeight: '600' }}>
+                      {lastLoadedScrollPage < maxPage
+                        ? `已载至 P.${lastLoadedScrollPage} / ${maxPage}`
+                        : `已达末尾 · 第 ${currentPage} / ${maxPage} 页`}
+                    </MyText>
+
+                    <TouchableOpacity
+                      disabled={lastLoadedScrollPage >= maxPage || loading}
+                      onPress={() => appendNextScrollPage(lastLoadedScrollPage + 1)}
+                      style={[
+                        styles.footerPageBtn,
+                        {
+                          backgroundColor: colors.surface,
+                          borderColor: colors.border,
+                          opacity: lastLoadedScrollPage >= maxPage ? 0.45 : 1,
+                        },
+                      ]}
+                    >
+                      <MyText style={{ color: colors.text, fontWeight: '600', fontSize: 13 }}>
+                        {lastLoadedScrollPage < maxPage ? '继续加载' : '已到底'}
+                      </MyText>
+                    </TouchableOpacity>
+                  </View>
+                )}
+              </Pressable>
+            </ScrollView>
+          )}
+        </View>
       </View>
 
       {/* Subtle Loading Banner when switching pages */}
@@ -2557,7 +4468,7 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
 
       {/* Always-visible Unobtrusive Bottom Status Strip */}
       <View
-        pointerEvents="none"
+        pointerEvents={isDesktopLayout ? 'auto' : 'none'}
         style={[
           styles.statusStrip,
           { backgroundColor: colors.readerBg },
@@ -2569,17 +4480,62 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         >
           {currentChapterLabel}
         </MyText>
-        <MyText style={[styles.statusStripText, { color: colors.readerTextMuted }]}>
-          P.{currentPage}/{maxPage}
-          {readerConfig.readMode === 'paged' && slices.length > 0
-            ? ` · ${pagedSliceIndex + 1}/${slices.length}`
-            : ''}{' '}
-          · {clockText}
-        </MyText>
+        {isDesktopLayout ? (
+          <View style={styles.desktopStatusControls}>
+            <TouchableOpacity
+              disabled={currentPage <= 1 && pagedSliceIndex <= 0}
+              onPress={() => {
+                if (readerConfig.readMode === 'paged') {
+                  handlePrevPaged();
+                } else {
+                  goToForumPage(currentPage - 1);
+                }
+              }}
+              style={{ opacity: currentPage <= 1 && pagedSliceIndex <= 0 ? 0.4 : 1 }}
+            >
+              <MyText style={[styles.statusStripText, { color: colors.primary, fontWeight: '600' }]}>
+                上一页
+              </MyText>
+            </TouchableOpacity>
+            <MyText style={[styles.statusStripText, { color: colors.readerTextMuted }]}>
+              P.{currentPage}/{maxPage}
+              {readerConfig.readMode === 'paged' && slices.length > 0
+                ? ` · ${pagedSliceIndex + 1}/${slices.length}`
+                : ''}{' '}
+              · {clockText}
+            </MyText>
+            <TouchableOpacity
+              disabled={currentPage >= maxPage && pagedSliceIndex + pagedStep >= slices.length}
+              onPress={() => {
+                if (readerConfig.readMode === 'paged') {
+                  handleNextPaged();
+                } else {
+                  goToForumPage(currentPage + 1);
+                }
+              }}
+              style={{
+                opacity:
+                  currentPage >= maxPage && pagedSliceIndex + pagedStep >= slices.length ? 0.4 : 1,
+              }}
+            >
+              <MyText style={[styles.statusStripText, { color: colors.primary, fontWeight: '600' }]}>
+                下一页
+              </MyText>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <MyText style={[styles.statusStripText, { color: colors.readerTextMuted }]}>
+            P.{currentPage}/{maxPage}
+            {readerConfig.readMode === 'paged' && slices.length > 0
+              ? ` · ${pagedSliceIndex + 1}/${slices.length}`
+              : ''}{' '}
+            · {clockText}
+          </MyText>
+        )}
       </View>
 
-      {/* Top HUD Overlay */}
-      {hudVisible ? (
+      {/* Top HUD Overlay (Mobile) */}
+      {!isDesktopLayout && hudVisible ? (
         <View
           style={[
             styles.topHud,
@@ -2700,8 +4656,8 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         </View>
       ) : null}
 
-      {/* Bottom HUD Overlay */}
-      {hudVisible ? (
+      {/* Bottom HUD Overlay (Mobile) */}
+      {!isDesktopLayout && hudVisible ? (
         <View
           style={[
             styles.bottomHud,
@@ -2772,9 +4728,9 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
         </View>
       ) : null}
 
-      {/* Modal 1: 目录 / 楼主发帖直达 */}
+      {/* Modal 1: 目录 / 楼主发帖直达 (used on mobile or narrow viewport < 960px) */}
       <Modal
-        visible={activePanel === 'toc'}
+        visible={activePanel === 'toc' && !isWideDesktop}
         transparent
         animationType="slide"
         onRequestClose={() => setActivePanel('none')}
@@ -2784,674 +4740,16 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
             onPress={() => {}}
             style={[
               styles.sheetCard,
-              { backgroundColor: colors.card, borderColor: colors.border },
+              {
+                backgroundColor: colors.card,
+                borderColor: colors.border,
+                maxWidth: isDesktopLayout ? 520 : undefined,
+                alignSelf: isDesktopLayout ? 'center' : undefined,
+                width: isDesktopLayout ? '100%' : undefined,
+              },
             ]}
           >
-            <View style={styles.sheetHeader}>
-              <MyText style={[styles.sheetTitle, { color: colors.text }]}>
-                {tocTab === 'directory' && displayTocEntries.length > 0
-                  ? `章节目录 (${displayTocEntries.length})`
-                  : fullOpScanComplete && displayFullOpEntries.length > 0
-                  ? `全楼目录 (${displayFullOpEntries.length})`
-                  : fullOpTocEntries.length > 0
-                  ? `全楼目录 (已载 ${fullOpTocEntries.length})`
-                  : '楼主发帖直达'}
-              </MyText>
-              <View style={styles.tocHeaderRight}>
-                {maxPage > 1 ? (
-                  <MyText style={{ fontSize: 11, color: colors.textSecondary }}>
-                    P.{currentPage}/{maxPage}
-                  </MyText>
-                ) : null}
-                <TouchableOpacity onPress={() => setActivePanel('none')}>
-                  <MyText style={{ color: colors.primary, fontWeight: '700' }}>关闭</MyText>
-                </TouchableOpacity>
-              </View>
-            </View>
-
-            {/* Two-tab switcher: explicit directory vs OP floors */}
-            <View style={[styles.tocTabRow, { borderColor: colors.border, backgroundColor: colors.surface }]}>
-              <TouchableOpacity
-                onPress={() => setTocTab('directory')}
-                style={[
-                  styles.tocTabBtn,
-                  tocTab === 'directory' ? { backgroundColor: colors.primary } : null,
-                ]}
-              >
-                <MyText
-                  style={{
-                    fontSize: 12,
-                    fontWeight: '700',
-                    color: tocTab === 'directory' ? colors.primaryText : colors.textSecondary,
-                  }}
-                >
-                  章节目录{threadTocEntries.length > 0 ? ` (${threadTocEntries.length})` : ''}
-                </MyText>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => setTocTab('floors')}
-                style={[
-                  styles.tocTabBtn,
-                  tocTab === 'floors' ? { backgroundColor: colors.primary } : null,
-                ]}
-              >
-                <MyText
-                  style={{
-                    fontSize: 12,
-                    fontWeight: '700',
-                    color: tocTab === 'floors' ? colors.primaryText : colors.textSecondary,
-                  }}
-                >
-                  {fullOpScanComplete && fullOpTocEntries.length > 0
-                    ? `全楼目录 (${fullOpTocEntries.length})`
-                    : fullOpScanLoading && fullOpTocEntries.length > 0
-                    ? `全楼目录 (${fullOpTocEntries.length}…)`
-                    : fullOpTocEntries.length > 0
-                    ? `全楼目录 (已载 ${fullOpTocEntries.length})`
-                    : `贴主楼层 (${maxPage > 1 ? `本页 ${opFloorEntries.length}` : opFloorEntries.length})`}
-                </MyText>
-              </TouchableOpacity>
-            </View>
-
-            {tocTab === 'directory' ? (
-              tocLoading ? (
-                <View style={{ paddingVertical: 20, alignItems: 'center', gap: 8 }}>
-                  <ActivityIndicator size="small" color={colors.primary} />
-                  <MyText style={{ fontSize: 12, color: colors.textSecondary }}>
-                    正在扫描首楼目录...
-                  </MyText>
-                </View>
-              ) : threadTocEntries.length > 0 ? (
-                <>
-                  {/* Chapter quick-jump input */}
-                  <View style={styles.pageJumpRow}>
-                    <View
-                      style={[
-                        styles.chapterSearchBox,
-                        {
-                          borderColor: colors.border,
-                          backgroundColor: colors.surface,
-                        },
-                      ]}
-                    >
-                      <TextInput
-                        allowFontScaling={false}
-                        value={chapterQuery}
-                        onChangeText={setChapterQuery}
-                        onSubmitEditing={handleSubmitChapterJump}
-                        placeholder={`章号 (1-${threadTocEntries.length}) 或搜索章节名...`}
-                        placeholderTextColor={colors.textSecondary}
-                        returnKeyType="go"
-                        style={[styles.chapterSearchInput, { color: colors.text }]}
-                      />
-                      {chapterQuery.length > 0 ? (
-                        <TouchableOpacity
-                          onPress={() => setChapterQuery('')}
-                          style={styles.chapterClearBtn}
-                        >
-                          <MyText style={{ fontSize: 14, color: colors.textSecondary }}>×</MyText>
-                        </TouchableOpacity>
-                      ) : null}
-                    </View>
-                    <TouchableOpacity
-                      onPress={handleSubmitChapterJump}
-                      style={[styles.pageJumpBtn, { backgroundColor: colors.primary }]}
-                    >
-                      <MyText style={{ color: colors.primaryText, fontSize: 12, fontWeight: '700' }}>
-                        直达
-                      </MyText>
-                    </TouchableOpacity>
-                  </View>
-
-                  {/* Compact quick chapter actions */}
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={styles.tocActionRow}
-                  >
-                    <TouchableOpacity
-                      onPress={() => setTocDescending((prev) => !prev)}
-                      style={[
-                        styles.tocActionChip,
-                        {
-                          backgroundColor: tocDescending ? colors.accentSoft : colors.surface,
-                          borderColor: tocDescending ? colors.primary : colors.border,
-                        },
-                      ]}
-                    >
-                      <MyText
-                        style={{
-                          fontSize: 11,
-                          fontWeight: '600',
-                          color: tocDescending ? colors.primary : colors.text,
-                        }}
-                      >
-                        {tocDescending ? '倒序 ↓' : '正序 ↑'}
-                      </MyText>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() => handleSelectTocEntry(displayTocEntries[0])}
-                      style={[
-                        styles.tocActionChip,
-                        { backgroundColor: colors.surface, borderColor: colors.border },
-                      ]}
-                    >
-                      <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
-                        首章
-                      </MyText>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() =>
-                        handleSelectTocEntry(displayTocEntries[displayTocEntries.length - 1])
-                      }
-                      style={[
-                        styles.tocActionChip,
-                        { backgroundColor: colors.surface, borderColor: colors.border },
-                      ]}
-                    >
-                      <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
-                        最新章
-                      </MyText>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={handleLocateCurrentChapterInToc}
-                      style={[
-                        styles.tocActionChip,
-                        { backgroundColor: colors.surface, borderColor: colors.border },
-                      ]}
-                    >
-                      <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
-                        定位当前
-                      </MyText>
-                    </TouchableOpacity>
-                  </ScrollView>
-
-                  {chapterQuery.trim().length > 0 ? (
-                    <MyText style={{ fontSize: 11, color: colors.textSecondary, marginBottom: 4 }}>
-                      匹配 {displayedTocEntries.length} / {threadTocEntries.length} 章
-                    </MyText>
-                  ) : null}
-
-                  <FlatList
-                    ref={tocListRef}
-                    data={displayedTocEntries}
-                    keyExtractor={(item) => item.entry.id}
-                    style={{ height: 310 }}
-                    keyboardShouldPersistTaps="handled"
-                    initialNumToRender={20}
-                    maxToRenderPerBatch={30}
-                    windowSize={9}
-                    onScrollToIndexFailed={(info) => {
-                      tocListRef.current?.scrollToOffset({
-                        offset: Math.max(0, info.averageItemLength * info.index),
-                        animated: false,
-                      });
-                      setTimeout(() => {
-                        try {
-                          tocListRef.current?.scrollToIndex({
-                            index: info.index,
-                            animated: true,
-                            viewPosition: 0.2,
-                          });
-                        } catch {
-                          // Fallback offset already scrolled near target
-                        }
-                      }, 80);
-                    }}
-                    ListEmptyComponent={
-                      <MyText
-                        style={{
-                          fontSize: 12,
-                          color: colors.textSecondary,
-                          textAlign: 'center',
-                          paddingVertical: 20,
-                        }}
-                      >
-                        没有找到匹配的章节
-                      </MyText>
-                    }
-                    renderItem={({ item: { entry, chapterNumber } }) => {
-                      const isCurrentChapter = Boolean(
-                        currentActiveOpPid && entry.pid === currentActiveOpPid,
-                      );
-                      const metaHint = [
-                        entry.page ? `P.${entry.page}` : '',
-                        entry.floorLabel || '',
-                        isCurrentChapter ? '当前' : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' · ');
-                      return (
-                        <TouchableOpacity
-                          onPress={() => handleSelectTocEntry(entry)}
-                          style={[
-                            styles.tocItem,
-                            {
-                              borderBottomColor: colors.divider,
-                              backgroundColor: isCurrentChapter ? colors.accentSoft : 'transparent',
-                              paddingHorizontal: isCurrentChapter ? 8 : 2,
-                              borderRadius: 6,
-                            },
-                          ]}
-                        >
-                          <View style={styles.tocItemHeader}>
-                            <MyText
-                              style={{
-                                fontSize: 11,
-                                fontWeight: '700',
-                                color: isCurrentChapter ? colors.primary : colors.textSecondary,
-                                minWidth: 34,
-                                marginRight: 6,
-                              }}
-                            >
-                              #{chapterNumber}
-                            </MyText>
-                            <MyText
-                              numberOfLines={2}
-                              style={{
-                                flex: 1,
-                                fontSize: 13,
-                                fontWeight: isCurrentChapter ? '700' : '500',
-                                color: isCurrentChapter ? colors.primary : colors.text,
-                              }}
-                            >
-                              {entry.title}
-                            </MyText>
-                            {metaHint ? (
-                              <MyText
-                                style={{
-                                  fontSize: 11,
-                                  color: isCurrentChapter ? colors.primary : colors.textSecondary,
-                                  marginLeft: 8,
-                                }}
-                              >
-                                {metaHint}
-                              </MyText>
-                            ) : null}
-                          </View>
-                        </TouchableOpacity>
-                      );
-                    }}
-                  />
-                </>
-              ) : (
-                <View style={{ paddingVertical: 20, alignItems: 'center', gap: 10 }}>
-                  <MyText style={{ fontSize: 13, color: colors.textSecondary, textAlign: 'center' }}>
-                    未在首楼检测到目录，已按贴主楼层生成导航。
-                  </MyText>
-                  <TouchableOpacity
-                    onPress={() => setTocTab('floors')}
-                    style={[styles.pageJumpBtn, { backgroundColor: colors.primary }]}
-                  >
-                    <MyText style={{ color: colors.primaryText, fontSize: 12, fontWeight: '700' }}>
-                      查看贴主楼层
-                    </MyText>
-                  </TouchableOpacity>
-                </View>
-              )
-            ) : (
-              <>
-                {!showAllFloors && displayFullOpEntries.length > 0 ? (
-                  <>
-                    {/* Search + ordinal quick-jump bar for full-thread OP directory */}
-                    <View style={styles.pageJumpRow}>
-                      <View
-                        style={[
-                          styles.chapterSearchBox,
-                          {
-                            borderColor: colors.border,
-                            backgroundColor: colors.surface,
-                          },
-                        ]}
-                      >
-                        <TextInput
-                          allowFontScaling={false}
-                          value={opTocQuery}
-                          onChangeText={setOpTocQuery}
-                          onSubmitEditing={handleSubmitFullOpJump}
-                          placeholder={
-                            fullOpScanComplete
-                              ? `序号 (1-${displayFullOpEntries.length}) 或搜索标题...`
-                              : '输入序号或搜索已加载标题...'
-                          }
-                          placeholderTextColor={colors.textSecondary}
-                          returnKeyType="go"
-                          style={[styles.chapterSearchInput, { color: colors.text }]}
-                        />
-                        {opTocQuery.length > 0 ? (
-                          <TouchableOpacity
-                            onPress={() => setOpTocQuery('')}
-                            style={styles.chapterClearBtn}
-                          >
-                            <MyText style={{ fontSize: 14, color: colors.textSecondary }}>×</MyText>
-                          </TouchableOpacity>
-                        ) : null}
-                      </View>
-                      <TouchableOpacity
-                        onPress={handleSubmitFullOpJump}
-                        style={[styles.pageJumpBtn, { backgroundColor: colors.primary }]}
-                      >
-                        <MyText style={{ color: colors.primaryText, fontSize: 12, fontWeight: '700' }}>
-                          直达
-                        </MyText>
-                      </TouchableOpacity>
-                    </View>
-
-                    {/* Quick actions */}
-                    <ScrollView
-                      horizontal
-                      showsHorizontalScrollIndicator={false}
-                      contentContainerStyle={styles.tocActionRow}
-                    >
-                      <TouchableOpacity
-                        onPress={() => setOpTocDescending((prev) => !prev)}
-                        style={[
-                          styles.tocActionChip,
-                          {
-                            backgroundColor: opTocDescending ? colors.accentSoft : colors.surface,
-                            borderColor: opTocDescending ? colors.primary : colors.border,
-                          },
-                        ]}
-                      >
-                        <MyText
-                          style={{
-                            fontSize: 11,
-                            fontWeight: '600',
-                            color: opTocDescending ? colors.primary : colors.text,
-                          }}
-                        >
-                          {opTocDescending ? '倒序 ↓' : '正序 ↑'}
-                        </MyText>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        onPress={() => handleSelectTocEntry(displayFullOpEntries[0])}
-                        style={[
-                          styles.tocActionChip,
-                          { backgroundColor: colors.surface, borderColor: colors.border },
-                        ]}
-                      >
-                        <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
-                          首篇
-                        </MyText>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        onPress={() => {
-                          if (fullOpScanComplete) {
-                            handleSelectTocEntry(displayFullOpEntries[displayFullOpEntries.length - 1]);
-                          } else {
-                            handleJumpToLatestOpPost();
-                          }
-                        }}
-                        style={[
-                          styles.tocActionChip,
-                          { backgroundColor: colors.surface, borderColor: colors.border },
-                        ]}
-                      >
-                        <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
-                          最新篇
-                        </MyText>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        onPress={handleLocateCurrentInFullOp}
-                        style={[
-                          styles.tocActionChip,
-                          { backgroundColor: colors.surface, borderColor: colors.border },
-                        ]}
-                      >
-                        <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
-                          定位当前
-                        </MyText>
-                      </TouchableOpacity>
-                      {fullOpScanTruncated && !fullOpScanLoading ? (
-                        <TouchableOpacity
-                          onPress={() => scanFullOpDirectory({ expandAll: true })}
-                          style={[
-                            styles.tocActionChip,
-                            { backgroundColor: colors.accentSoft, borderColor: colors.primary },
-                          ]}
-                        >
-                          <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
-                            继续扫描全部
-                          </MyText>
-                        </TouchableOpacity>
-                      ) : fullOpScanFailed && !fullOpScanLoading ? (
-                        <TouchableOpacity
-                          onPress={() => scanFullOpDirectory({ expandAll: fullOpScanTruncated })}
-                          style={[
-                            styles.tocActionChip,
-                            { backgroundColor: colors.accentSoft, borderColor: colors.primary },
-                          ]}
-                        >
-                          <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
-                            重试扫描
-                          </MyText>
-                        </TouchableOpacity>
-                      ) : fullOpScanComplete && !fullOpScanLoading ? (
-                        <TouchableOpacity
-                          onPress={() => scanFullOpDirectory({ force: true })}
-                          style={[
-                            styles.tocActionChip,
-                            { backgroundColor: colors.surface, borderColor: colors.border },
-                          ]}
-                        >
-                          <MyText style={{ fontSize: 11, fontWeight: '600', color: colors.text }}>
-                            刷新目录
-                          </MyText>
-                        </TouchableOpacity>
-                      ) : null}
-                    </ScrollView>
-
-                    {/* Scan progress / exact summary status */}
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        marginBottom: 6,
-                        gap: 6,
-                      }}
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
-                        {fullOpScanLoading ? (
-                          <ActivityIndicator size="small" color={colors.primary} />
-                        ) : null}
-                        <MyText style={{ fontSize: 11, color: colors.textSecondary, flexShrink: 1 }}>
-                          {fullOpScanLoading && fullOpScanProgress
-                            ? `正在汇总全楼目录：${fullOpScanProgress.done}/${fullOpScanProgress.total} 页（已载 ${fullOpTocEntries.length} 篇）...`
-                            : fullOpScanComplete && fullOpScanProgress
-                            ? `已汇总全楼 ${displayFullOpEntries.length} 篇（共 ${fullOpScanProgress.total} 页）`
-                            : fullOpScanTruncated && fullOpScanProgress
-                            ? `已汇总前 ${fullOpScanProgress.done}/${fullOpScanProgress.total} 页（共 ${fullOpTocEntries.length} 篇）`
-                            : fullOpScanFailed
-                            ? `部分页面加载失败（已载 ${displayFullOpEntries.length} 篇），可点重试`
-                            : opTocQuery.trim().length > 0
-                            ? `匹配 ${displayedFullOpEntries.length} / ${displayFullOpEntries.length} 篇`
-                            : `当前显示 ${displayFullOpEntries.length} 篇`}
-                        </MyText>
-                      </View>
-                      {!authorOnly && allFloorEntries.length > opFloorEntries.length ? (
-                        <TouchableOpacity onPress={() => setShowAllFloors(true)}>
-                          <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
-                            看本页全部 ({allFloorEntries.length})
-                          </MyText>
-                        </TouchableOpacity>
-                      ) : null}
-                    </View>
-
-                    {opTocQuery.trim().length > 0 && (fullOpScanComplete || fullOpScanLoading) ? (
-                      <MyText style={{ fontSize: 11, color: colors.textSecondary, marginBottom: 4 }}>
-                        匹配 {displayedFullOpEntries.length} / {displayFullOpEntries.length} 篇
-                      </MyText>
-                    ) : null}
-
-                    <FlatList
-                      ref={fullOpListRef}
-                      data={displayedFullOpEntries}
-                      keyExtractor={(item) => item.entry.id}
-                      style={{ height: 310 }}
-                      keyboardShouldPersistTaps="handled"
-                      initialNumToRender={20}
-                      maxToRenderPerBatch={30}
-                      windowSize={9}
-                      onScrollToIndexFailed={(info) => {
-                        fullOpListRef.current?.scrollToOffset({
-                          offset: Math.max(0, info.averageItemLength * info.index),
-                          animated: false,
-                        });
-                        setTimeout(() => {
-                          try {
-                            fullOpListRef.current?.scrollToIndex({
-                              index: info.index,
-                              animated: true,
-                              viewPosition: 0.35,
-                            });
-                          } catch {
-                            // Fallback offset already scrolled near target
-                          }
-                        }, 80);
-                      }}
-                      ListEmptyComponent={
-                        <MyText
-                          style={{
-                            fontSize: 12,
-                            color: colors.textSecondary,
-                            textAlign: 'center',
-                            paddingVertical: 20,
-                          }}
-                        >
-                          没有找到匹配的楼层
-                        </MyText>
-                      }
-                      renderItem={({ item: { entry, chapterNumber } }) => {
-                        const isCurrent = Boolean(
-                          currentActiveOpPid && entry.pid === currentActiveOpPid,
-                        );
-                        const metaHint = [
-                          entry.page ? `P.${entry.page}` : '',
-                          entry.floorLabel || '',
-                          isCurrent ? '当前' : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ');
-                        return (
-                          <TouchableOpacity
-                            onPress={() => handleSelectTocEntry(entry)}
-                            style={[
-                              styles.tocItem,
-                              {
-                                borderBottomColor: colors.divider,
-                                backgroundColor: isCurrent ? colors.accentSoft : 'transparent',
-                                paddingHorizontal: isCurrent ? 8 : 2,
-                                borderRadius: 6,
-                              },
-                            ]}
-                          >
-                            <View style={styles.tocItemHeader}>
-                              <MyText
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: '700',
-                                  color: isCurrent ? colors.primary : colors.textSecondary,
-                                  minWidth: 38,
-                                  marginRight: 6,
-                                }}
-                              >
-                                #{chapterNumber}
-                              </MyText>
-                              <MyText
-                                numberOfLines={2}
-                                style={{
-                                  flex: 1,
-                                  fontSize: 13,
-                                  fontWeight: isCurrent ? '700' : '500',
-                                  color: isCurrent ? colors.primary : colors.text,
-                                }}
-                              >
-                                {entry.title}
-                              </MyText>
-                              {metaHint ? (
-                                <MyText
-                                  style={{
-                                    fontSize: 11,
-                                    color: isCurrent ? colors.primary : colors.textSecondary,
-                                    marginLeft: 8,
-                                  }}
-                                >
-                                  {metaHint}
-                                </MyText>
-                              ) : null}
-                            </View>
-                          </TouchableOpacity>
-                        );
-                      }}
-                    />
-                  </>
-                ) : (
-                  <>
-                    {renderOpPostJumpControls()}
-                    {!authorOnly && allFloorEntries.length > opFloorEntries.length ? (
-                      <View style={styles.floorFilterRow}>
-                        <MyText style={{ fontSize: 11, color: colors.textSecondary }}>
-                          {showAllFloors ? '当前显示本页全部楼层' : '仅显示贴主楼层'}
-                        </MyText>
-                        <TouchableOpacity onPress={() => setShowAllFloors((prev) => !prev)}>
-                          <MyText style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
-                            {showAllFloors ? '返回全楼目录' : `显示全部 (${allFloorEntries.length})`}
-                          </MyText>
-                        </TouchableOpacity>
-                      </View>
-                    ) : null}
-                    <ScrollView style={{ height: 280 }}>
-                      {(showAllFloors && !authorOnly ? allFloorEntries : opFloorEntries).length > 0 ? (
-                        (showAllFloors && !authorOnly ? allFloorEntries : opFloorEntries).map((entry, idx) => {
-                          const isCurrent = Boolean(
-                            currentActiveOpPid && entry.pid === currentActiveOpPid,
-                          );
-                          const showOrdinal = Boolean(
-                            !(showAllFloors && !authorOnly) && authorOnly && effectiveOpMeta,
-                          );
-                          const ordinal = showOrdinal
-                            ? computeOpPostOrdinal(currentPage, idx, effectiveOpMeta!.postsPerPage)
-                            : undefined;
-                          const headerLabel = ordinal
-                            ? `第 ${ordinal} 次 · ${entry.floorLabel || '楼层'}${isCurrent ? ' · 当前' : ''}`
-                            : `${entry.floorLabel || '楼层'} · P.${entry.page || currentPage}${isCurrent ? ' · 当前' : ''}`;
-                          return (
-                            <TouchableOpacity
-                              key={entry.id}
-                              onPress={() => handleSelectTocEntry(entry)}
-                              style={[
-                                styles.tocItem,
-                                {
-                                  borderBottomColor: colors.divider,
-                                  backgroundColor: isCurrent ? colors.accentSoft : 'transparent',
-                                  paddingHorizontal: isCurrent ? 8 : 2,
-                                  borderRadius: 6,
-                                },
-                              ]}
-                            >
-                              <MyText style={{ fontSize: 12, fontWeight: '700', color: colors.primary }}>
-                                {headerLabel}
-                              </MyText>
-                              <MyText
-                                numberOfLines={2}
-                                style={{ fontSize: 13, color: colors.text, marginTop: 2 }}
-                              >
-                                {entry.title}
-                              </MyText>
-                            </TouchableOpacity>
-                          );
-                        })
-                      ) : (
-                        <MyText style={{ color: colors.textSecondary, paddingVertical: 16, textAlign: 'center' }}>
-                          当前页暂无贴主楼层
-                        </MyText>
-                      )}
-                    </ScrollView>
-                  </>
-                )}
-              </>
-            )}
+            {renderTocPanelContent(false)}
           </Pressable>
         </Pressable>
       </Modal>
@@ -3468,7 +4766,13 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
             onPress={() => {}}
             style={[
               styles.sheetCard,
-              { backgroundColor: colors.card, borderColor: colors.border },
+              {
+                backgroundColor: colors.card,
+                borderColor: colors.border,
+                maxWidth: isDesktopLayout ? 520 : undefined,
+                alignSelf: isDesktopLayout ? 'center' : undefined,
+                width: isDesktopLayout ? '100%' : undefined,
+              },
             ]}
           >
             <View style={styles.sheetHeader}>
@@ -3598,6 +4902,38 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
               </View>
             </View>
 
+            {/* Desktop Column Width (560..1040) */}
+            {isDesktopLayout ? (
+              <View style={styles.settingRow}>
+                <MyText style={[styles.settingLabel, { color: colors.text }]}>正文栏宽</MyText>
+                <View style={styles.stepperRow}>
+                  <TouchableOpacity
+                    onPress={() =>
+                      updateNovelReaderConfig({
+                        desktopMaxWidth: Math.max(560, desktopMaxWidth - 40),
+                      })
+                    }
+                    style={[styles.stepBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
+                  >
+                    <MyText style={{ color: colors.text, fontWeight: '700' }}>-</MyText>
+                  </TouchableOpacity>
+                  <MyText style={[styles.stepVal, { color: colors.text, minWidth: 46 }]}>
+                    {desktopMaxWidth}
+                  </MyText>
+                  <TouchableOpacity
+                    onPress={() =>
+                      updateNovelReaderConfig({
+                        desktopMaxWidth: Math.min(1040, desktopMaxWidth + 40),
+                      })
+                    }
+                    style={[styles.stepBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
+                  >
+                    <MyText style={{ color: colors.text, fontWeight: '700' }}>+</MyText>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : null}
+
             {/* First Line Indent */}
             <View style={styles.settingRow}>
               <MyText style={[styles.settingLabel, { color: colors.text }]}>段首缩进</MyText>
@@ -3679,6 +5015,35 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
               </View>
             </View>
 
+            {/* Desktop Two-Page Spread Toggle */}
+            {isDesktopLayout && readerConfig.readMode === 'paged' ? (
+              <View style={styles.settingRow}>
+                <MyText style={[styles.settingLabel, { color: colors.text }]}>宽屏双页</MyText>
+                <TouchableOpacity
+                  onPress={() =>
+                    updateNovelReaderConfig({ desktopTwoPage: !readerConfig.desktopTwoPage })
+                  }
+                  style={[
+                    styles.modeBtn,
+                    {
+                      backgroundColor: readerConfig.desktopTwoPage ? colors.primary : colors.surface,
+                      borderColor: readerConfig.desktopTwoPage ? colors.primary : colors.border,
+                    },
+                  ]}
+                >
+                  <MyText
+                    style={{
+                      color: readerConfig.desktopTwoPage ? colors.primaryText : colors.text,
+                      fontWeight: '600',
+                      fontSize: 13,
+                    }}
+                  >
+                    {readerConfig.desktopTwoPage ? '已开启（≥1180px）' : '已关闭'}
+                  </MyText>
+                </TouchableOpacity>
+              </View>
+            ) : null}
+
             {/* Script Conversion (简繁转换) */}
             <View style={styles.settingRow}>
               <MyText style={[styles.settingLabel, { color: colors.text }]}>简繁转换</MyText>
@@ -3730,7 +5095,13 @@ const NovelReaderScreen: React.FC<NovelReaderProps> = ({ route, navigation }) =>
             onPress={() => {}}
             style={[
               styles.sheetCard,
-              { backgroundColor: colors.card, borderColor: colors.border },
+              {
+                backgroundColor: colors.card,
+                borderColor: colors.border,
+                maxWidth: isDesktopLayout ? 560 : undefined,
+                alignSelf: isDesktopLayout ? 'center' : undefined,
+                width: isDesktopLayout ? '100%' : undefined,
+              },
             ]}
           >
             <View style={styles.sheetHeader}>
@@ -3850,8 +5221,49 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
+  workspaceRow: {
+    flex: 1,
+    flexDirection: 'row',
+    minHeight: 0,
+  },
+  desktopTopBar: {
+    height: 46,
+    paddingHorizontal: 14,
+    borderBottomWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  desktopTitleGroup: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  desktopBarActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  desktopBarBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  desktopTocSidebar: {
+    width: 300,
+    minHeight: 0,
+    overflow: 'hidden',
+    borderRightWidth: 1,
+    padding: 12,
+  },
+  sidebarInner: {
+    flex: 1,
+    minHeight: 0,
+  },
   contentArea: {
     flex: 1,
+    minWidth: 0,
   },
   centerBox: {
     flex: 1,
@@ -3934,6 +5346,30 @@ const styles = StyleSheet.create({
     paddingVertical: 48,
     paddingHorizontal: 16,
   },
+  prependPageBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    borderRadius: 8,
+    borderWidth: 1,
+    marginBottom: 16,
+  },
+  pageBoundaryDivider: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 8,
+    marginBottom: 18,
+  },
+  bottomLoadingFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 18,
+  },
   scrollPageFooter: {
     marginTop: 16,
     paddingTop: 16,
@@ -3995,6 +5431,11 @@ const styles = StyleSheet.create({
     gap: 12,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: 'transparent',
+  },
+  desktopStatusControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
   },
   statusStripText: {
     fontSize: 11,
@@ -4192,7 +5633,9 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   tocItem: {
-    paddingVertical: 10,
+    height: TOC_ROW_HEIGHT,
+    justifyContent: 'center',
+    paddingVertical: 4,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   settingRow: {

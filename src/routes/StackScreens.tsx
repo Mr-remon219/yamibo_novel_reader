@@ -1,5 +1,6 @@
 import React from 'react';
-import {createStackNavigator} from '@react-navigation/stack';
+import { Platform } from 'react-native';
+import { createStackNavigator } from '@react-navigation/stack';
 import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
 import {useSnapshot} from 'valtio/react';
 import MangaDetailScreen from '../screens/MangaDetailScreen';
@@ -25,20 +26,24 @@ const Tab = createBottomTabNavigator<MainTabsParamList>();
 const MainTabs: React.FC = () => {
   const {config, favorites} = useSnapshot(appStore);
   const theme = getThemeById(config.themeId);
+  const isWeb = Platform.OS === 'web';
 
   return (
     <Tab.Navigator
       initialRouteName="NovelHome"
+      tabBar={isWeb ? () => null : undefined}
       screenOptions={{
         headerShown: false,
-        tabBarStyle: {
-          backgroundColor: theme.colors.surface,
-          borderTopColor: theme.colors.border,
-          borderTopWidth: 1,
-          height: px2dp(96),
-          paddingBottom: px2dp(10),
-          paddingTop: px2dp(8),
-        },
+        tabBarStyle: isWeb
+          ? {display: 'none'}
+          : {
+              backgroundColor: theme.colors.surface,
+              borderTopColor: theme.colors.border,
+              borderTopWidth: 1,
+              height: px2dp(96),
+              paddingBottom: px2dp(10),
+              paddingTop: px2dp(8),
+            },
         tabBarActiveTintColor: theme.colors.primary,
         tabBarInactiveTintColor: theme.colors.textSecondary,
         tabBarLabelStyle: {
@@ -87,7 +92,16 @@ function StackScreens() {
   const theme = getThemeById(config.themeId);
 
   return (
-    <Stack.Navigator initialRouteName="MainTabs" screenOptions={{headerShown: false}}>
+    <Stack.Navigator
+      initialRouteName="MainTabs"
+      screenOptions={{
+        headerShown: false,
+        cardStyle:
+          Platform.OS === 'web'
+            ? {flex: 1, height: '100%', minHeight: 0, overflow: 'hidden'}
+            : undefined,
+      }}
+    >
       <Stack.Screen name="MainTabs" component={MainTabs} />
       <Stack.Screen
         name="HomeScreen"
@@ -119,7 +133,10 @@ function StackScreens() {
         component={CommentScreen}
         options={{
           headerShown: true,
-          headerStyle: {backgroundColor: theme.colors.primary, height: px2dp(80)},
+          headerStyle: {
+            backgroundColor: theme.colors.primary,
+            height: Platform.OS === 'web' ? 52 : px2dp(80),
+          },
           headerStatusBarHeight: 0,
           headerTintColor: theme.colors.primaryText,
           headerTitleStyle: {fontWeight: 'normal'},
